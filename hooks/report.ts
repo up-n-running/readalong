@@ -67,6 +67,7 @@ async function makeReport($: $, s: Settings, name: ProblemName | null, surface: 
       `chime ${now.chime}`,
       `alert ${isOn(now.alert)}`,
       `microphone pause ${isOn(now.micPause)}`,
+      `media keys ${isOn(now.mediaKeys)}`,
       `voice ${VOICES.find(voice => voice.id === now.voice)?.option ?? 'other'}`,
       `speed ${now.speed}`,
       `player ${s.player}`,

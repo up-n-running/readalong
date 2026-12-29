@@ -223,7 +223,7 @@ async function drawMenu($: $, s: Settings, ui: UI, e: ReplyEvent, now: Now): Pro
   // A terminal gives a field under a reply no keys: what is typed goes to the prompt. The panel's
   // has them. The opening is the press's own, as one it does not wait for counts as unasked.
   const openForCode = async () => {
-    const opened = await openPanel($, 24, true)
+    const opened = await openPanel($, 25, true)
     if (opened?.isPlaced === false) $.ui.toast(`The panel could not open (${opened.reason})`)
   }
   const code = { say: (text: string) => $.ui.toast(text), ...(e.surface === 'terminal' ? { open: openForCode } : {}) }

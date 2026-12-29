@@ -170,6 +170,12 @@
       "title": "Say what is skipped",
       "description": "Code, tables, formulas and web addresses are shown but not read aloud. On says that one was passed over, in a word or two (code, 3 lines; table, 4 rows; link), and says a list item's number, or whether its box is ticked. Off passes over them in silence.",
       "default": true
+    },
+    "mediaKeys": {
+      "type": "boolean",
+      "title": "Media keys",
+      "description": "Have the keys on your keyboard or headset that control music work the reading, whichever app you are in: play/pause pauses it and resumes it, previous and next go back and forward a sentence. Your music has the keys back when the reading ends. Off leaves them to your music.",
+      "default": true
     }
   }
 }

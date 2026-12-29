@@ -112,6 +112,10 @@ type Host = {
   takeOver: () => void
   /** A program starts recording from a microphone, or stops: the service stops the reading heard. */
   setMic: (isOn: boolean) => void
+  /** A media key is pressed, play/pause unless said: false when the service has no use for it, so it is left to other apps. */
+  pressKey: (key?: 'previous' | 'next') => boolean
+  /** Holds back the service's answers on a route, until the function this returns is called. */
+  holdBack: (route: string) => () => void
   /** The service as it stands: installed, and answering. */
   state: { isInstalled: boolean; isUp: boolean }
   /** The service stops, on its idle timer or in the middle of a sound, forgetting the clips it made; the plugin starts it again. */
@@ -160,6 +164,25 @@ function fakeMachine(
   let isMicOn = false
   /** Whether the reading heard asked for the microphone to be ignored. */
   let isMicIgnored = false
+  /** Whether the reading heard is one the play/pause key pauses, and the readings paused that wait for it, the last at the end. */
+  let areKeysTaken = false
+  const waiting = new Map<string, (state: string) => void>()
+  /** The routes whose answers are held back, each until its promise settles. */
+  const late = new Map<string, Promise<void>>()
+  let steps: number[] = []
+  const moved = () => {
+    const by = steps
+    steps = []
+    return { steps: by }
+  }
+  /** The reading a media key paused, until another is heard. */
+  let keyPaused: string | null = null
+  /** The reading told to go on, until it claims the voice: whether it was pressed to pause again meanwhile. */
+  let going: { owner: string; pauses: boolean } | null = null
+  const tell = (owner: string, as: string) => {
+    waiting.get(owner)?.(as)
+    waiting.delete(owner)
+  }
   /** The clips the service holds: those made since it last started. */
   const clips = new Set<string>()
   /** The readings a microphone stopped, which the service refuses from then on. */
@@ -208,6 +231,40 @@ function fakeMachine(
       }
       isMicOn = isOn
     },
+    holdBack: route => {
+      let letGo = () => {}
+      late.set(route, new Promise(resolve => (letGo = resolve)))
+      return () => {
+        late.delete(route)
+        letGo()
+      }
+    },
+    pressKey: key => {
+      const by = key === 'next' ? 1 : -1
+      if (heardOwner !== null) {
+        if (!areKeysTaken) return false
+        if (key !== undefined) {
+          steps.push(by)
+          if (current !== null) finish(current, 'stepped')
+          return true
+        }
+        if (current !== null) finish(current, 'paused')
+        keyPaused = heardOwner
+        heardOwner = null
+        return true
+      }
+      if (going !== null) {
+        if (key !== undefined) steps.push(by)
+        else going.pauses = !going.pauses
+        return true
+      }
+      const last = [...waiting.keys()].at(-1)
+      if (last === undefined) return false
+      if (key !== undefined) steps.push(by)
+      else going = { owner: last, pauses: false }
+      tell(last, key === undefined ? 'resume' : 'stepped')
+      return true
+    },
   }
   const json = (data: unknown, status = 200) => ({
     value: { status, ok: status >= 200 && status < 300, headers: { 'content-type': 'application/json' }, text: JSON.stringify(data) },
@@ -219,7 +276,7 @@ function fakeMachine(
     return { value: state.isInstalled }
   })
   on('fs.read', () => (state.isInstalled ? { value: 'the-token' } : { deny: 'ENOENT' }))
-  on('http.fetch', async ($, e) => {
+  const answer = async (e: { url: string; init?: { body?: unknown } }) => {
     const route = e.url.replace(/^https?:\/\/[^/]+/, '')
     if (!state.isUp) return { deny: 'connect ECONNREFUSED' }
     if (route === '/health') return json({ status: 'healthy', service: 'readalong', protocol: 6, model: true })
@@ -247,8 +304,9 @@ function fakeMachine(
       const isOverlay = body.overlay === true
       host.players.push(String(body.player))
       if (hushed.has(owner)) return json({ error: 'a microphone started recording, which stopped this reading', code: 'mic' }, 409)
-      if (!isOverlay && owner !== heardOwner) return json({ error: 'another reading is being heard', code: 'not-heard' }, 409)
+      if (!isOverlay && owner !== heardOwner) return json({ error: 'another reading is being heard', code: owner === keyPaused ? 'paused' : 'not-heard' }, 409)
       if (typeof body.clip === 'string' && !clips.has(body.clip)) return json({ error: 'no such clip', code: 'unknown-clip' }, 404)
+      if (typeof body.clip === 'string' && steps.length > 0) return json({ play: '', state: 'stepped', error: '', ...moved() })
       const id = `play-${(count += 1)}`
       if (body.player === options.failPlayer) return json({ play: id, state: 'failed', error: 'Connection refused' })
       host.played.push(typeof body.sound === 'string' ? `${body.sound}${isOverlay ? ' (over)' : ''}` : String(body.clip))
@@ -269,7 +327,7 @@ function fakeMachine(
       if (play.state === 'playing' && left > 0) await Promise.race([clock.sleep(Math.min(left, Number(body.seconds) * 1000)), play.ended])
       if (!state.isUp) return { deny: 'socket hang up' }
       if (play.state === 'playing' && clock.now() >= play.endsAt) finish(play, 'done')
-      return json({ state: play.state, error: '' })
+      return json({ state: play.state, error: '', ...(play.state === 'stepped' ? moved() : {}) })
     }
     if (route === '/v1/stop') {
       host.stops += 1
@@ -282,9 +340,25 @@ function fakeMachine(
       if (body.yields === true && isMicOn && body.ignores_mic !== true) return json({ granted: false, reason: 'mic' })
       if (body.yields === true && heardOwner !== null && heardOwner !== owner) return json({ granted: false })
       if (current !== null && current.owner !== owner) finish(current, 'taken')
-      heardOwner = owner
+      tell(owner, 'over')
+      keyPaused = going?.owner === owner && going.pauses ? owner : null
+      heardOwner = keyPaused === null ? owner : null
+      going = null
       isMicIgnored = body.ignores_mic === true
+      areKeysTaken = body.takes_keys === true
       return json({ granted: true })
+    }
+    if (route === '/v1/keys') {
+      if (heardOwner === owner) areKeysTaken = body.takes_keys === true
+      if (body.resumes === true && waiting.has(owner)) going = { owner, pauses: false }
+      if (body.takes_keys !== true || body.resumes === true) tell(owner, 'over')
+      return json({})
+    }
+    if (route === '/v1/paused') {
+      if (heardOwner === owner) return json({ state: 'over', steps: [] })
+      const told = new Promise<string>(resolve => waiting.set(owner, resolve))
+      const said = await Promise.race([told, clock.sleep(Number(body.seconds) * 1000).then(() => 'paused')])
+      return json({ state: said, ...(said === 'stepped' ? moved() : {}) })
     }
     if (route === '/v1/mic') {
       if (heardOwner === owner) isMicIgnored = body.ignores_mic === true
@@ -296,11 +370,18 @@ function fakeMachine(
     }
     if (route === '/v1/release') {
       host.listed.push('release')
+      tell(owner, 'over')
+      if (going?.owner === owner) going = null
       if (current !== null && current.owner === owner) finish(current, 'stopped')
       if (heardOwner === owner) heardOwner = null
       return json({})
     }
     return json({ error: 'not found' }, 404)
+  }
+  on('http.fetch', async ($, e) => {
+    const said = await answer(e)
+    await late.get(e.url.replace(/^https?:\/\/[^/]+/, ''))
+    return said
   })
   on('process.run', async ($, e) => {
     host.ran.push(e.argv.slice(2, 4).map(String))
@@ -775,6 +856,288 @@ test('picking what the microphone does never takes the voice back from another s
   expect(host.played).toHaveLength(2)
   expect(await toggleShows(ui)).toBe('Resume')
   expect(host.toasts).toEqual([])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('the play/pause key pauses the reading and resumes it where it was, however it was paused', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  expect(host.pressKey()).toBe(false)
+  await press(ui, 'read')
+  await clock.advance(1000)
+  expect(host.played).toEqual([heard(S1), heard(S2)])
+
+  expect(host.pressKey()).toBe(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  // Long after, and with the question to the service asked again and again meanwhile.
+  await clock.advance(60_000)
+  expect(host.played).toHaveLength(2)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toEqual([heard(S1), heard(S2), heard(S2)])
+
+  // Paused with the button, then by a microphone.
+  await press(ui, 'read')
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(host.played).toHaveLength(4)
+  host.setMic(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  host.setMic(false)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toHaveLength(5)
+
+  // Resumed with the button, the key pauses again: it does not resume twice.
+  await press(ui, 'read')
+  await press(ui, 'read')
+  await clock.advance(10)
+  expect(host.pressKey()).toBe(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.toasts).toEqual([])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('the previous and next keys move the reading by a sentence as the buttons do, paused or not', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  expect(host.pressKey('next')).toBe(false)
+  await press(ui, 'read')
+  await clock.advance(10)
+  expect(host.played).toEqual([heard(S1)])
+  expect(host.pressKey('next')).toBe(true)
+  await clock.advance(10)
+  expect(host.played).toEqual([heard(S1), heard(S2)])
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  expect(host.pressKey('previous')).toBe(true)
+  await clock.advance(10)
+  expect(host.played).toEqual([heard(S1), heard(S2), heard(S1)])
+  // Before the first, it is said again, as with the button.
+  expect(host.pressKey('previous')).toBe(true)
+  await clock.advance(10)
+  expect(host.played).toEqual([heard(S1), heard(S2), heard(S1), heard(S1)])
+  expect(await toggleShows(ui)).toBe('Pause')
+
+  // Paused, it moves and keeps still, and goes on from there.
+  await press(ui, 'read')
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  await clock.advance(20_000)
+  expect(host.played).toHaveLength(4)
+  expect(host.pressKey('previous')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S1)).toBe(YELLOW)
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(host.played.slice(4)).toEqual([heard(S2)])
+
+  // Past the last the reading ends, and the keys are left to other apps.
+  while (!(await isIdle(ui)) && host.played.length < 9) {
+    expect(host.pressKey('next')).toBe(true)
+    await clock.advance(10)
+  }
+  expect(await isIdle(ui)).toBe(true)
+  expect(host.pressKey('next')).toBe(false)
+  expect(host.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('keys pressed at once after another, at either end, do as the buttons would', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(10)
+  host.pressKey('previous')
+  host.pressKey('next')
+  await clock.advance(10)
+  expect(host.played).toEqual([heard(S1), heard(S2)])
+  // Past the last sentence there is no way back.
+  for (let i = 0; i < 9; i += 1) host.pressKey('next')
+  host.pressKey('previous')
+  await clock.advance(10)
+  expect(await isIdle(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('a key pressed while a reading resumes counts once it is heard', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { synthMs: 2000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(2010)
+  expect(host.played).toEqual([heard(S1)])
+  for (const resume of [() => Promise.resolve(void host.pressKey()), () => press(ui, 'read')]) {
+    expect(host.pressKey()).toBe(true)
+    await clock.settle()
+    expect(await toggleShows(ui)).toBe('Resume')
+    // At another speed its sentence is made anew, which takes a while.
+    await press(ui, 'faster')
+    await resume()
+    await clock.advance(100)
+    const played = host.played.length
+    expect(host.pressKey()).toBe(true)
+    await clock.advance(5000)
+    expect(await toggleShows(ui)).toBe('Resume')
+    expect(host.played).toHaveLength(played)
+    expect(host.pressKey()).toBe(true)
+    await clock.advance(10)
+    expect(await toggleShows(ui)).toBe('Pause')
+    expect(host.played).toHaveLength(played + 1)
+  }
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('a reading paused while it asks for the voice still has the keys', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  const letGo = host.holdBack('/v1/claim')
+  await press(ui, 'read')
+  await press(ui, 'read')
+  expect(await toggleShows(ui)).toBe('Resume')
+  letGo()
+  await clock.settle()
+  expect(host.played).toEqual([])
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toEqual([heard(S1)])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('the service knows that a reading resumes by its button before it asks for the voice', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await press(ui, 'read')
+  const asked = host.listed.length
+  const letGo = host.holdBack('/v1/keys')
+  const pressed = press(ui, 'read')
+  await clock.settle()
+  expect(host.listed).toHaveLength(asked)
+  letGo()
+  await pressed
+  await clock.advance(10)
+  expect(host.listed.slice(asked)).toEqual(['claim:take'])
+  expect(await toggleShows(ui)).toBe('Pause')
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('the play/pause key is left to other apps once a reading ends, paused or not', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(3000)
+  expect(await isIdle(ui)).toBe(true)
+  expect(host.pressKey()).toBe(false)
+
+  await press(ui, 'read')
+  await press(ui, 'read')
+  expect(await toggleShows(ui)).toBe('Resume')
+  await press(ui, 'stop')
+  const played = host.played.length
+  expect(host.pressKey()).toBe(false)
+  await clock.advance(1000)
+  expect(host.played).toHaveLength(played)
+  expect(await isIdle(ui)).toBe(true)
+  await ui.unmount()
+})
+
+test('the play/pause key resumes a reading another session took over, once that one is no longer heard', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  host.takeOver()
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  // The first press pauses the other session's, the second this one's again: it was paused last.
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(100)
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('with the play/pause key off, picked while paused, the key is let go; it is remembered', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await press(ui, 'read')
+  await press(ui, 'settings')
+  await press(ui, 'advanced:toggle')
+  expect(await chosen(ui, 'mediaKeys', ['On', 'Off'])).toBe('On')
+  await press(ui, 'mediaKeys:Off')
+  expect(await chosen(ui, 'mediaKeys', ['On', 'Off'])).toBe('Off')
+  expect(host.pressKey()).toBe(false)
+  expect(await toggleShows(ui)).toBe('Resume')
+
+  // Picked back while still paused, it resumes; off while it reads, the reading goes on.
+  await press(ui, 'mediaKeys:On')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  const played = host.played.length
+  await press(ui, 'mediaKeys:Off')
+  expect(host.pressKey()).toBe(false)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toHaveLength(played)
+  await press(ui, 'stop')
+
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await press(ui, 'read')
+  expect(host.pressKey()).toBe(false)
+  await press(ui, 'read')
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(false)
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('mediaKeys off in /config: the play/pause key is left alone', { ...SLOW, options: { mediaKeys: false } }, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  expect(host.pressKey()).toBe(false)
+  await press(ui, 'read')
+  expect(host.pressKey()).toBe(false)
   await press(ui, 'stop')
   await ui.unmount()
 })
@@ -1595,6 +1958,8 @@ test('a voice picked with nothing being read says hello in it, and no reply show
   expect(host.played).toEqual([heard(emma, 1, 'bf_emma')])
   expect(await chosen(ui, 'voice', ['Heart', 'Emma', 'Michael'])).toBe('Emma')
   expect(await ui.find({ key: 'next' })).toBeUndefined()
+  // Over in a moment, it leaves the media keys to other apps.
+  expect(host.pressKey()).toBe(false)
 
   // Another pick before the first is done: that one stops, the new one says hello.
   await press(ui, 'voice:Michael')
@@ -1694,6 +2059,7 @@ test('in the editor each name and each of its choices sit in boxes of one height
     unread: ['Dim', 'Plain'],
     alert: ['On', 'Off'],
     micPause: ['Pause', 'Ignore'],
+    mediaKeys: ['On', 'Off'],
     cues: ['Say', 'Silent'],
   }
   for (const [key, words] of Object.entries(rows)) {
@@ -1701,7 +2067,7 @@ test('in the editor each name and each of its choices sit in boxes of one height
   }
   // The names: as many boxes of that height, ten columns wide, as there are rows.
   const names = (await ui.findAll({ type: 'Box' })).filter(box => box.props.width === 10 && box.props.minHeight === LEVEL.minHeight)
-  expect(names.map(name => name.text)).toEqual(['Auto-read', 'Chime', 'Voice', 'Highlight', 'Colour', 'Follow', 'Unread', 'Alert', 'Microphone', 'Skipped', 'Own colour'])
+  expect(names.map(name => name.text)).toEqual(['Auto-read', 'Chime', 'Voice', 'Highlight', 'Colour', 'Follow', 'Unread', 'Alert', 'Microphone', 'Media keys', 'Skipped', 'Own colour'])
   for (const name of names) expect(name.props).toMatchObject(LEVEL)
   await press(ui, 'settings')
   await ui.unmount()
@@ -2544,7 +2910,7 @@ test('/readalong asks for room for the classic layout\'s extra lines', SLOW, asy
   await $.command.run({ command: 'readalong', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 200 } })
   await $.command.run({ command: 'readalong', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 200 } })
   await clock.settle()
-  expect(asked).toEqual([24, 27])
+  expect(asked).toEqual([25, 28])
 })
 
 test('when a reading ends by itself, the panel lets it go', SLOW, async ($, on) => {

@@ -167,7 +167,7 @@ export async function lookAtMic($: $, s: Settings) {
 
 /** Claims the voice for a call where no one is read and no microphone records, and gives what came of it. */
 async function claimFor($: $, s: Settings, owner: string): Promise<'granted' | 'failed' | Busy> {
-  const claimed = await call($, '/v1/claim', { owner, yields: true, ignores_mic: !(await settingNow($, s, 'micPause')) })
+  const claimed = await call($, '/v1/claim', { owner, yields: true, ignores_mic: !(await settingNow($, s, 'micPause')), keeps_keys: true })
   if (!claimed.ok) return 'failed'
   const isMic = claimed.data.reason === 'mic'
   isMicKept &&= isMic
