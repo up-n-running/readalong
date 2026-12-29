@@ -34,6 +34,16 @@ function voice(on: On, clock: MockClock, given: { sessions?: number; isInstalled
     routes: [] as string[],
     languages: [] as string[],
     log: () => sounds.map(sound => (sound.state === 'done' ? sound.name : `${sound.name} [${sound.state}]`)),
+    /** Whether each that claimed the voice left the media keys with a reading paused. */
+    keeps: [] as unknown[],
+    /** Whether play/pause is pressed just before the next sound starts. */
+    isPausedFirst: false,
+    /** The media key pressed: `next` ends the sound heard for the reading to move on from, play/pause pauses it. */
+    presses: (key: 'next' | 'pause') => {
+      if (v.heard === null) return
+      end(v.heard, key === 'next' ? 'stepped' : 'paused')
+      if (key === 'pause') v.heard = null
+    },
     micStarts: () => {
       v.isMicOn = true
       if (v.heard === null) return
@@ -87,6 +97,7 @@ function voice(on: On, clock: MockClock, given: { sessions?: number; isInstalled
       return answer({ clip: body.input, words: [], ms: 2000 })
     }
     if (route === '/v1/claim') {
+      v.keeps.push(body.keeps_keys)
       if (body.yields === true && v.isMicOn && body.ignores_mic !== true) return answer({ granted: false, reason: 'mic' })
       if (body.yields === true && v.heard !== null && v.heard !== owner) return answer({ granted: false, reason: 'heard' })
       if (v.heard !== null && v.heard !== owner) end(v.heard, 'taken')
@@ -96,6 +107,11 @@ function voice(on: On, clock: MockClock, given: { sessions?: number; isInstalled
     if (route === '/v1/play') {
       if (hushed.has(owner)) return answer({ code: 'mic', error: 'a microphone records' }, 409)
       if (body.overlay !== true && owner !== v.heard) return answer({ code: 'not-heard', error: 'another is heard' }, 409)
+      if (v.isPausedFirst) {
+        v.isPausedFirst = false
+        v.heard = null
+        return answer({ code: 'paused', error: 'a media key paused this reading' }, 409)
+      }
       if (v.isMute) return answer({ play: '0', state: 'failed', error: 'no audio player was found', code: 'no-player' })
       // One that sounds over what is heard is no one's turn, and no one waits for its end.
       if (body.overlay === true) {
@@ -112,7 +128,7 @@ function voice(on: On, clock: MockClock, given: { sessions?: number; isInstalled
       if (sound === undefined) return answer({ code: 'unknown-play', error: 'no such play' }, 404)
       if (sound.state === 'playing') await Promise.race([clock.sleep(Math.max(0, sound.endsAt - clock.now())), sound.ended])
       if (sound.state === 'playing' && clock.now() >= sound.endsAt) sound.state = 'done'
-      return answer({ state: sound.state })
+      return answer({ state: sound.state, ...(sound.state === 'stepped' ? { steps: [1] } : {}) })
     }
     if (route === '/v1/stop' || route === '/v1/release') {
       end(owner, 'stopped')
@@ -242,6 +258,55 @@ test('answered while it is said between two sentences, it is cut off and the rea
   expect(v.log()).toEqual(['One is read.', 'Claude is waiting for your OK to run git. [stopped]', 'Two is read. [playing]'])
   await clock.advance(5000)
   expect(v.log().slice(2)).toEqual(['Two is read.', 'Three is read.'])
+  await ui.unmount()
+})
+
+test('the media keys work the reading while it is said between two sentences: next moves on, play/pause pauses', ON, async ($, on) => {
+  const clock = mock.clock(on)
+  const v = voice(on, clock)
+  await prompt($)
+  await clock.advance(SETTLE - 100)
+  const ui = await $.ui.mount(REPLY)
+  await ui.press({ key: 'read' })
+  await clock.advance(2500)
+  v.presses('next')
+  await clock.advance(100)
+  expect(v.log()).toEqual(['One is read.', 'Claude is waiting for your OK to run git. [stepped]', 'Three is read. [playing]'])
+  await ui.press({ key: 'stop' })
+
+  // Heard once, it is not said again as the reading resumes.
+  await $.session.state(BUSY)
+  await prompt($)
+  await clock.advance(SETTLE - 100)
+  await ui.press({ key: 'restart' })
+  await clock.advance(2500)
+  v.presses('pause')
+  await clock.advance(5000)
+  expect(v.log().slice(3)).toEqual(['One is read.', 'Claude is waiting for your OK to run git. [paused]'])
+  await ui.press({ key: 'read' })
+  await clock.advance(100)
+  expect(v.log().slice(5)).toEqual(['Two is read. [playing]'])
+  await ui.unmount()
+})
+
+test('paused by a media key just before it is said between two sentences, it is said all the same', ON, async ($, on) => {
+  const clock = mock.clock(on)
+  const v = voice(on, clock)
+  await prompt($)
+  await clock.advance(SETTLE - 100)
+  const ui = await $.ui.mount(REPLY)
+  await ui.press({ key: 'read' })
+  await clock.advance(1500)
+  v.isPausedFirst = true
+  await clock.advance(600)
+  expect(v.log()).toEqual(['One is read.'])
+  await clock.advance(30_000)
+  expect(v.log()).toEqual(['One is read.', 'Claude is waiting for your OK to run git.'])
+  // The reading, still paused, kept the media keys meanwhile.
+  expect(v.keeps).toEqual([undefined, true])
+  await ui.press({ key: 'read' })
+  await clock.advance(100)
+  expect(v.log().slice(2)).toEqual(['Two is read. [playing]'])
   await ui.unmount()
 })
 

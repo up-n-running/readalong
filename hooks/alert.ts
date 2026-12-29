@@ -203,7 +203,7 @@ async function ring($: $, s: Settings, w: Wait) {
 async function sayAlone($: $, s: Settings, w: Wait, clips: readonly string[]): Promise<boolean> {
   // A new name each time: the service refuses for good one that a microphone stopped.
   const owner = crypto.randomUUID()
-  const claimed = await call($, '/v1/claim', { owner, yields: true, ignores_mic: !(await settingNow($, s, 'micPause')) })
+  const claimed = await call($, '/v1/claim', { owner, yields: true, ignores_mic: !(await settingNow($, s, 'micPause')), keeps_keys: true })
   // While another session is read, a stop is told by its sound: one limit may stop several sessions at once.
   if (w.stop !== undefined && claimed.ok && claimed.data.reason === 'heard') {
     await cannotCall($, s, await chimeOver($, s, 'down', owner))

@@ -9,6 +9,7 @@ speech server of the test's own, as for a user who brings their own.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
@@ -867,6 +868,408 @@ class DictationTest(unittest.TestCase):
             broken.assert_called_once()
 
 
+class MediaKeysTest(unittest.TestCase):
+    """What the play/pause key does, on any system: Voice.press, and what each system is told (MediaKeys)."""
+
+    def setUp(self) -> None:
+        self.serve = the_service()
+        self.voice = self.serve.Voice()
+
+    def wait(self, owner: str) -> list[str]:
+        """Has `owner` wait for the key, as its session does once paused; what it is told lands in the list."""
+        told: list[str] = []
+        waiting = threading.Thread(target=lambda: told.append(self.voice.wait_for_keys(owner, 10)[0]), daemon=True)
+        waiting.start()
+        self.addCleanup(waiting.join, 5)
+        self.addCleanup(self.voice.release, owner)
+        deadline = time.monotonic() + 5
+        while (owner not in self.voice.paused or self.voice.paused[owner].asking == 0) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return told
+
+    def told(self, said: list[str]) -> str:
+        deadline = time.monotonic() + 5
+        while not said and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return said[0] if said else 'nothing'
+
+    def test_the_key_pauses_the_reading_heard_and_resumes_it(self) -> None:
+        voice = self.voice
+        self.assertEqual(voice.keys_state(), 'none')
+        voice.claim('reader', False, takes_keys=True)
+        self.assertEqual(voice.keys_state(), 'playing')
+        voice.press('toggle')
+        self.assertEqual(voice.keys_state(), 'paused')
+        with self.assertRaises(self.serve.Refused) as refused:
+            voice.play(Path('x.wav'), 1, 'reader', 'auto', False)
+        self.assertEqual(refused.exception.code, 'paused')
+        said = self.wait('reader')
+        voice.press('toggle')
+        self.assertEqual(self.told(said), 'resume')
+        voice.claim('reader', False, takes_keys=True)
+        self.assertEqual(voice.keys_state(), 'playing')
+        voice.release('reader')
+        self.assertEqual(voice.keys_state(), 'none')
+
+    def test_a_second_press_before_the_session_asks_is_not_lost(self) -> None:
+        self.voice.claim('reader', False, takes_keys=True)
+        self.voice.press('toggle')
+        self.voice.press('toggle')
+        self.assertEqual(self.voice.wait_for_keys('reader', 10), ('resume', []))
+
+    def test_a_headset_that_sends_play_or_pause_alone(self) -> None:
+        voice = self.voice
+        voice.claim('reader', False, takes_keys=True)
+        voice.press('play')
+        self.assertEqual(voice.keys_state(), 'playing')
+        voice.press('pause')
+        self.assertEqual(voice.keys_state(), 'paused')
+        said = self.wait('reader')
+        voice.press('pause')
+        self.assertEqual((said, voice.keys_state()), ([], 'paused'))
+        voice.press('play')
+        self.assertEqual(self.told(said), 'resume')
+
+    def test_previous_and_next_move_the_reading_heard(self) -> None:
+        voice = self.voice
+        voice.claim('reader', False, takes_keys=True)
+        voice.press('next')
+        voice.press('next')
+        voice.press('previous')
+        self.assertEqual((voice.steps_of('other'), voice.steps_of('reader'), voice.steps_of('reader')), ([], [1, 1, -1], []))
+        self.assertEqual((voice.owner, voice.keys_state()), ('reader', 'playing'))
+        # A move no one asked after is not left for another reading, nor for one that leaves the keys alone.
+        voice.press('next')
+        voice.claim('other', False)
+        voice.press('next')
+        self.assertEqual(voice.steps_of('other'), [])
+
+    def test_previous_and_next_move_a_paused_reading_and_it_stays_paused(self) -> None:
+        voice = self.voice
+        voice.claim('reader', False, takes_keys=True)
+        voice.press('next')
+        voice.press('toggle')  # before its session was told of the move, which is not lost
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('stepped', [1]))
+        self.assertEqual(voice.keys_state(), 'paused')
+        # Told once: the next question waits, rather than be answered over and over.
+        asked = time.monotonic()
+        self.assertEqual(voice.wait_for_keys('reader', 0.2), ('paused', []))
+        self.assertGreaterEqual(time.monotonic() - asked, 0.15)
+        voice.press('previous')
+        voice.press('previous')
+        voice.press('toggle')
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('stepped', [-1, -1]))
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+
+    def test_presses_while_a_reading_resumes_are_kept_until_it_is_heard(self) -> None:
+        for by_hand in (False, True):
+            with self.subTest(by_hand=by_hand):
+                voice = self.serve.Voice()
+                voice.claim('reader', False, takes_keys=True)
+                voice.press('toggle')
+                if by_hand:  # its own button resumes it
+                    voice.wait_for_keys('reader', 0)
+                    voice.heed_keys('reader', True, resumes=True)
+                else:
+                    voice.press('toggle')
+                    self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+                # It makes its sentence now, and has not claimed the voice.
+                self.assertEqual(voice.keys_state(), 'playing')
+                voice.press('next')
+                voice.press('toggle')
+                self.assertEqual(voice.keys_state(), 'paused')
+                self.assertEqual(voice.claim('reader', False, takes_keys=True), (True, ''))
+                with self.assertRaises(self.serve.Refused) as refused:
+                    voice.play(Path('x.wav'), 1, 'reader', 'auto', False)
+                self.assertEqual((refused.exception.code, voice.keys_state()), ('paused', 'paused'))
+                self.assertEqual(voice.wait_for_keys('reader', 10), ('stepped', [1]))
+                # Resumed again, and moved only: it is told as it plays.
+                voice.press('play')
+                self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+                voice.press('previous')
+                voice.claim('reader', False, takes_keys=True)
+                self.assertEqual(voice.play(Path('x.wav'), 1, 'reader', 'auto', False).state, 'stepped')
+                self.assertEqual(voice.steps_of('reader'), [-1])
+
+    def test_of_two_readings_the_keys_work_the_one_its_button_resumes(self) -> None:
+        voice = self.voice
+        for owner in ('first', 'second'):
+            voice.claim(owner, False, takes_keys=True)
+            voice.press('pause')
+        voice.heed_keys('first', True, resumes=True)
+        voice.press('toggle')
+        self.assertEqual((voice.paused['first'].pauses, voice.paused['second'].state), (True, 'paused'))
+        # Paused again before it is heard, it stops no reading that began meanwhile.
+        voice.claim('answer', True, takes_keys=True)
+        voice.current = self.serve.Play('answer', False)
+        self.assertEqual(voice.claim('first', False, takes_keys=True), (True, ''))
+        self.assertEqual((voice.owner, voice.current.stop_as, voice.keys_state()), ('answer', None, 'playing'))
+        self.assertEqual(voice.wait_for_keys('first', 0), ('paused', []))
+
+    def test_a_reading_paused_while_its_sentence_is_made_keeps_the_keys(self) -> None:
+        voice = self.voice
+        with unittest.mock.patch.object(self.serve, 'PAUSED_S', 0.05):
+            voice.claim('reader', False, takes_keys=True)
+            voice.asks('reader', 1)
+            voice.press('next')
+            voice.press('toggle')
+            time.sleep(0.1)
+            self.assertEqual(voice.keys_state(), 'paused')
+            voice.asks('reader', -1)
+            self.assertEqual(voice.wait_for_keys('reader', 1), ('stepped', [1]))
+            time.sleep(0.1)
+            self.assertEqual(voice.keys_state(), 'none')
+
+    def test_three_quick_presses_pause_resume_and_pause(self) -> None:
+        self.voice.claim('reader', False, takes_keys=True)
+        for _ in range(3):
+            self.voice.press('toggle')
+        self.assertEqual(self.voice.keys_state(), 'paused')
+        self.assertEqual(self.voice.wait_for_keys('reader', 0.05), ('paused', []))
+
+    def test_a_press_while_the_paused_sound_still_ends(self) -> None:
+        voice = self.voice
+        voice.claim('reader', False, takes_keys=True)
+        voice.current = self.serve.Play('reader', False)
+        voice.press('toggle')
+        self.assertEqual((voice.current.stop_as, voice.keys_state()), ('paused', 'paused'))
+        voice.press('next')
+        voice.press('toggle')
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('stepped', [1]))
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+
+    def test_only_the_last_question_of_a_session_is_told(self) -> None:
+        earlier = self.wait('reader')
+        later: list[Any] = []
+        waiting = threading.Thread(target=lambda: later.append(self.voice.wait_for_keys('reader', 10)), daemon=True)
+        waiting.start()
+        while self.voice.paused['reader'].asking < 2:
+            time.sleep(0.01)
+        self.voice.press('next')
+        waiting.join(5)
+        self.assertEqual((self.told(earlier), later), ('paused', [('stepped', [1])]))
+
+    def test_a_reading_left_paused_gives_the_keys_back_in_the_end(self) -> None:
+        with unittest.mock.patch.object(self.serve, 'KEPT_S', 0.3):
+            said = self.wait('reader')
+            time.sleep(0.2)
+            self.assertEqual((said, self.voice.keys_state()), ([], 'paused'))
+            self.assertEqual(self.told(said), 'over')
+            self.assertEqual(self.voice.keys_state(), 'none')
+            self.voice.press('toggle')
+            self.assertEqual(self.voice.keys_state(), 'none')
+
+    def test_of_two_readings_paused_the_last_resumes_and_then_the_other(self) -> None:
+        first, second = self.wait('first'), self.wait('second')
+        self.voice.press('toggle')
+        self.assertEqual((self.told(second), first), ('resume', []))
+        self.voice.claim('second', False, takes_keys=True)
+        self.voice.release('second')
+        self.voice.press('toggle')
+        self.assertEqual(self.told(first), 'resume')
+
+    def test_a_reading_that_goes_on_or_ends_by_hand_no_longer_waits(self) -> None:
+        said = self.wait('reader')
+        self.voice.claim('reader', False, takes_keys=True)
+        self.assertEqual(self.told(said), 'over')
+        self.voice.release('reader')
+        said = self.wait('reader')
+        self.voice.release('reader')
+        self.assertEqual((self.told(said), self.voice.keys_state()), ('over', 'none'))
+
+    def test_a_reading_that_leaves_the_key_alone(self) -> None:
+        voice = self.voice
+        voice.claim('reader', False)
+        self.assertEqual(voice.keys_state(), 'none')
+        voice.press('toggle')
+        self.assertEqual(voice.owner, 'reader')
+        # Picked on, then off, while it reads; then off while it is paused.
+        voice.heed_keys('reader', True)
+        self.assertEqual(voice.keys_state(), 'playing')
+        voice.heed_keys('reader', False)
+        self.assertEqual(voice.keys_state(), 'none')
+        voice.release('reader')
+        said = self.wait('reader')
+        self.assertEqual(voice.keys_state(), 'paused')
+        voice.heed_keys('reader', False)
+        self.assertEqual((self.told(said), voice.keys_state()), ('over', 'none'))
+        # Another session's reading, with the key on, is not resumed over this one.
+        voice.claim('reader', False)
+        other = self.wait('other')
+        voice.press('toggle')
+        self.assertEqual((other, voice.keys_state()), ([], 'none'))
+
+    def test_a_paused_reading_keeps_the_keys_while_an_alert_is_said(self) -> None:
+        voice = self.voice
+        voice.claim('alert', True, keeps_keys=True)
+        self.assertEqual(voice.keys_state(), 'none')
+        voice.press('toggle')
+        self.assertEqual(voice.owner, 'alert')
+        voice.release('alert')
+        said = self.wait('reader')
+        voice.claim('alert', True, keeps_keys=True)
+        self.assertEqual(voice.keys_state(), 'paused')
+        voice.press('next')
+        self.assertEqual(self.told(said), 'stepped')
+        # The key does as the player's button: the reading goes on, and takes the voice from the alert.
+        voice.press('toggle')
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+        self.assertEqual(voice.claim('reader', False, takes_keys=True), (True, ''))
+        self.assertEqual((voice.owner, voice.keys_state()), ('reader', 'playing'))
+
+    def test_a_session_that_ended_paused_gives_the_key_back(self) -> None:
+        with unittest.mock.patch.object(self.serve, 'PAUSED_S', 0.1):
+            self.assertEqual(self.voice.wait_for_keys('gone', 0), ('paused', []))
+            self.assertEqual(self.voice.keys_state(), 'paused')
+            time.sleep(0.2)
+            self.assertEqual(self.voice.keys_state(), 'none')
+            self.voice.press('toggle')
+        self.assertEqual(self.voice.paused, {})
+
+    def heard(self, pressed: list[str], count: int) -> list[str]:
+        deadline = time.monotonic() + 5
+        while len(pressed) < count and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return pressed
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('dbus-daemon'), 'needs D-Bus')
+    def test_a_linux_desktop_finds_a_player_while_there_is_a_reading(self) -> None:
+        from jeepney import DBusAddress, HeaderFields, message_bus, new_method_call, new_signal
+        from jeepney.io.blocking import open_dbus_connection
+
+        daemon = subprocess.Popen(
+            ['dbus-daemon', '--session', '--nofork', '--print-address=1'], stdout=subprocess.PIPE, text=True
+        )
+        self.addCleanup(daemon.stdout.close)
+        self.addCleanup(daemon.wait)
+        self.addCleanup(daemon.kill)
+        address = daemon.stdout.readline().strip()
+        pressed: list[str] = []
+        with (
+            unittest.mock.patch.dict(os.environ, {'DBUS_SESSION_BUS_ADDRESS': address}),
+            open_dbus_connection(bus=address) as desktop,
+        ):
+            keys = self.serve.LinuxKeys(pressed.append)
+            # As MATE's settings daemon, which has the keys and tells everyone who listens.
+            desktop.send_and_get_reply(message_bus.RequestName(keys.KEEPERS[1]), timeout=5)
+
+            def is_there(wanted: bool) -> bool:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    said = desktop.send_and_get_reply(message_bus.NameHasOwner(keys.NAME), timeout=5)
+                    if said.body[0] == wanted:
+                        return True
+                    time.sleep(0.02)
+                return False
+
+            def ask(interface: str, method: str, *asked: Any) -> Any:
+                player = DBusAddress(keys.PATH, bus_name=keys.NAME, interface=interface)
+                return desktop.send_and_get_reply(new_method_call(player, method, *asked), timeout=5).body
+
+            self.assertTrue(is_there(False))
+            keys.show('playing')
+            while (said := desktop.receive(timeout=5)).header.fields.get(HeaderFields.member) != 'GrabMediaPlayerKeys':
+                pass
+            self.assertEqual(said.body[0], keys.NAME)
+            keeper = DBusAddress('/org/mate/SettingsDaemon/MediaKeys', interface='org.mate.SettingsDaemon.MediaKeys')
+            for player, key in (('music', 'Play'), (keys.NAME, 'Play'), (keys.NAME, 'Next')):
+                desktop.send(new_signal(keeper, 'MediaPlayerKeyPressed', 'ss', (player, key)))
+            self.assertEqual(self.heard(pressed, 2), ['toggle', 'next'])
+            pressed.clear()
+            self.assertTrue(is_there(True))
+            self.assertEqual(ask(keys.PROPERTIES, 'Get', 'ss', (keys.PLAYER, 'PlaybackStatus')), (('s', 'Playing'),))
+            for method in ('PlayPause', 'Previous', 'Next', 'Pause', 'Play'):
+                ask(keys.PLAYER, method)
+            self.assertEqual(pressed, ['toggle', 'previous', 'next', 'pause', 'play'])
+            keys.show('paused')
+            self.assertEqual(ask(keys.PROPERTIES, 'GetAll', 's', (keys.PLAYER,))[0]['PlaybackStatus'], ('s', 'Paused'))
+            self.assertIn('PlayPause', ask('org.freedesktop.DBus.Introspectable', 'Introspect')[0])
+            keys.show('none')
+            self.assertTrue(is_there(False))
+            self.assertIsNone(keys.error)
+
+    @unittest.skipUnless(os.name == 'nt', 'needs Windows')
+    def test_windows_gives_the_keys_while_there_is_a_reading(self) -> None:
+        pressed: list[str] = []
+        keys = self.serve.WindowsKeys(pressed.append)
+        self.addCleanup(keys.show, 'none')
+        keys.show('playing')
+        time.sleep(0.5)
+        if isinstance(keys.error, OSError):
+            self.skipTest(f'no desktop here, or its keys are taken: {keys.error}')
+        self.assertIsNone(keys.error)
+        press = ctypes.windll.user32.keybd_event  # type: ignore[attr-defined]
+        for count, key in enumerate((0xB3, 0xB1, 0xB0), 1):
+            press(key, 0, 0, 0)
+            press(key, 0, 2, 0)
+            self.heard(pressed, count)
+        self.assertEqual(pressed, ['toggle', 'previous', 'next'])
+        keys.show('none')
+        keys.thread.join(5)
+        self.assertFalse(keys.thread.is_alive())
+
+    def test_windows_gives_the_keys_back_at_once_and_has_them_for_a_reading_that_starts_meanwhile(self) -> None:
+        # Windows' own functions, but for the keys: what waits is woken by a message, or after TURN_MS.
+        user32 = unittest.mock.Mock()
+        message, gives_back, goes_on = threading.Event(), threading.Event(), threading.Event()
+        user32.PeekMessageW.return_value = 0
+        user32.PostThreadMessageW.side_effect = lambda *_: message.set()
+
+        def wait(_count: int, _handles: None, _all: bool, most_ms: int, _input: int) -> None:
+            message.wait(most_ms / 1000)
+            message.clear()
+
+        def give_back(*_: Any) -> None:
+            gives_back.set()
+            goes_on.wait(5)
+
+        user32.MsgWaitForMultipleObjects.side_effect = wait
+        user32.UnregisterHotKey.side_effect = give_back
+
+        def had(times: int) -> int:
+            deadline = time.monotonic() + 3
+            while user32.RegisterHotKey.call_count < times and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return user32.RegisterHotKey.call_count
+
+        with (
+            unittest.mock.patch.object(ctypes, 'WinDLL', lambda *_, **__: user32, create=True),
+            unittest.mock.patch.object(self.serve.WindowsKeys, 'TURN_MS', 60_000),
+        ):
+            keys = self.serve.WindowsKeys(lambda key: None)
+            self.addCleanup(goes_on.set)
+            keys.show('playing')
+            self.assertEqual(had(4), 4)
+            keys.show('none')
+            self.assertTrue(gives_back.wait(3), 'they are given back only once TURN_MS is over')
+            keys.show('playing')
+            goes_on.set()
+            self.assertEqual(had(8), 8)
+            keys.show('none')
+            keys.thread.join(3)
+            self.assertFalse(keys.thread.is_alive())
+            self.assertIsNone(keys.error)
+            self.assertEqual(user32.UnregisterHotKey.call_count, 8)
+
+    def test_nothing_is_loaded_until_a_reading_takes_the_key_and_a_system_without_it_reads_on(self) -> None:
+        made = unittest.mock.Mock(side_effect=OSError('no such thing'))
+        with unittest.mock.patch.object(self.serve, 'system_keys', made):
+            key = self.serve.MediaKeys(self.voice.press)
+            key.look('none')
+            made.assert_not_called()
+            key.look('playing')
+            key.look('paused')
+            made.assert_called_once()
+
+    def test_the_keys_are_kept_over_a_moment_with_nothing_to_work(self) -> None:
+        system = unittest.mock.Mock()
+        with unittest.mock.patch.object(self.serve, 'system_keys', lambda press: system):
+            keys = self.serve.MediaKeys(self.voice.press)
+            for state in ('playing', 'none', 'paused', 'none', 'none'):
+                keys.look(state)
+        self.assertEqual([call.args[0] for call in system.show.call_args_list], ['playing', 'paused', 'none'])
+
+
 class ProbeTest(unittest.TestCase):
     def test_a_refusal_whose_body_never_arrives_counts_as_no_answer(self) -> None:
         sys.path.insert(0, str(HERE))
@@ -1609,6 +2012,74 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(self.serve('stop').returncode, 0)
         self.assertIsNone(self.health())
         self.assertNotIn('cannot be listened for', (self.data / 'server.log').read_text())
+
+    def test_the_key_works_a_reading_from_its_claim_to_its_end(self) -> None:
+        shown = self.data / 'key'
+        started = self.serve('start', env={**self.env, 'READALONG_KEYS': f'file:{shown}'})
+        self.assertEqual(started.returncode, 0, started.stderr)
+        upstream = f'http://127.0.0.1:{self.upstream.server_address[1]}'
+        _, made = self.ask('/v1/clips', {'input': 'A long sentence.', 'voice': 'af_heart', 'speed': 1, 'upstream': upstream})
+
+        def shows(state: str) -> None:
+            deadline = time.monotonic() + 5
+            while (said := shown.read_text() if shown.exists() else 'none') != state and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(said, state)
+
+        def press(key: str) -> None:
+            pressed = shown.with_suffix('.writing')
+            pressed.write_text(key)
+            pressed.replace(shown.with_suffix('.pressed'))
+
+        def read(**more: bool) -> str:
+            self.ask('/v1/claim', {'owner': 'reader', 'yields': False, **more})
+            return self.ask('/v1/play', {'clip': made['clip'], 'owner': 'reader'})[1]['play']
+
+        read()
+        time.sleep(1.2)
+        self.assertFalse(shown.exists(), 'a session that does not ask for the key took it')
+        play = read(takes_keys=True)
+        press('toggle')
+        self.assertEqual(self.ask('/v1/wait', {'play': play, 'owner': 'reader', 'seconds': 5})[1]['state'], 'paused')
+        shows('paused')
+        self.assertEqual(self.ask('/v1/paused', {'owner': 'reader', 'seconds': 0.2})[1], {'state': 'paused', 'steps': []})
+        # An alert is said meanwhile: the keys stay with the reading.
+        self.ask('/v1/claim', {'owner': 'alert', 'yields': True, 'keeps_keys': True})
+        self.ask('/v1/play', {'clip': made['clip'], 'owner': 'alert'})
+        time.sleep(1.2)
+        self.assertEqual(shown.read_text(), 'paused')
+        self.ask('/v1/release', {'owner': 'alert'})
+        press('toggle')
+        self.assertEqual(self.ask('/v1/paused', {'owner': 'reader', 'seconds': 10})[1], {'state': 'resume', 'steps': []})
+        play = read(takes_keys=True)
+        shows('playing')
+        press('next')
+        moved = self.ask('/v1/wait', {'play': play, 'owner': 'reader', 'seconds': 5})[1]
+        self.assertEqual((moved['state'], moved['steps']), ('stepped', [1]))
+        press('previous')
+        time.sleep(1.2)  # between two sentences: told as it asks to play the next
+        moved = self.ask('/v1/play', {'clip': made['clip'], 'owner': 'reader'})[1]
+        self.assertEqual((moved['state'], moved['steps']), ('stepped', [-1]))
+        self.assertEqual(self.ask('/v1/play', {'clip': made['clip'], 'owner': 'reader'})[1]['state'], 'playing')
+        self.ask('/v1/keys', {'owner': 'reader', 'takes_keys': False})
+        shows('none')
+        self.ask('/v1/keys', {'owner': 'reader', 'takes_keys': True})
+        shows('playing')
+        self.ask('/v1/release', {'owner': 'reader'})
+        shows('none')
+        self.assertEqual(self.ask('/v1/paused', {'seconds': 0})[0], 400)
+        self.assertNotIn('Traceback', (self.data / 'server.log').read_text())
+
+    def test_a_reading_left_paused_does_not_keep_an_idle_voice_up(self) -> None:
+        started = self.serve('start', env={**self.env, 'READALONG_KEYS': 'off', 'READALONG_IDLE_MINUTES': '0.05'})
+        self.assertEqual(started.returncode, 0, started.stderr)
+        deadline = time.monotonic() + 25
+        try:
+            while time.monotonic() < deadline:
+                self.ask('/v1/paused', {'owner': 'reader', 'seconds': 1})
+        except OSError:
+            pass
+        self.assertLess(time.monotonic(), deadline, 'the voice was still up')
 
 
 ANNOUNCE = """

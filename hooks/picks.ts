@@ -39,6 +39,7 @@ const TAKES: { [K in PickName]: (value: unknown) => Now[K] | undefined } = {
   alert: bool,
   chime: oneOf(isChime),
   micPause: bool,
+  mediaKeys: bool,
   cues: bool,
   view: oneOf(isView),
 }

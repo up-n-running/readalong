@@ -216,6 +216,13 @@ Two things stay because you added them yourself: the marketplace entry in Claude
 - **Microphone on macOS.** On macOS 14.2 or later, Siri does not pause the reading. Apple's own
   dictation does, but it holds automatic reading for a minute at most: an answer that finishes later
   in a long dictation may be read while macOS mutes it.
+- **Media keys.** While a reply is read, the keys that control music work the reading instead,
+  whichever app you are in, and so do a headset's buttons. Play/pause (F8 on a Mac) pauses it and
+  resumes it, and previous and next (F7 and F9) go back and forward a sentence. A paused reading
+  keeps the keys, for half an hour at most. Then, or once the reading ends, your music has them
+  back. On Linux, a GNOME or KDE desktop leaves the keys with music that was already playing. On
+  Windows, a Bluetooth headset's buttons stay with your music. To leave the keys alone, open
+  **Advanced** in the gear menu and pick **Off** under Media keys.
 - **Several sessions.** If Claude Code is open in several projects, only one answer is read at a time.
   When the voice passes from one session to another, it first says the name on that session's tab, or
   the project's folder while the tab has no name yet. To hear another name, rename the session with
@@ -356,6 +363,7 @@ any other setting, so readalong cannot tell if you chose them.
 | `chimeSound` | `auto` | The chime: `rise`, `ripple`, `chord`, or `off`. `auto` is `rise` with `autoRead`, and `off` without. With `autoRead`, the chime plays before each answer, or alone for an answer that is ready while another is being read. Without, one you choose plays alone when an answer is ready or Claude is waiting for you, and a falling sound plays if Claude stops on an error |
 | `micPause` | `true` | Pause the reading when a program starts using your microphone, and read no answer automatically meanwhile |
 | `cues` | `true` | Say when code, a table, a formula or a web address is skipped, and say list numbers and checkboxes |
+| `mediaKeys` | `true` | While a reply is read or paused, have the keyboard's play/pause, previous and next keys work the reading instead of your music |
 | `player` | `auto` | The program that plays the sound. `auto` uses the system's own; on Linux, the first of `pw-play`, `paplay`, `aplay`, `ffplay` that works |
 | `voice` | `heart` | The English voice: `heart`, `emma`, `michael`, or `other` |
 | `otherVoice` | | With `other`: a voice of your own speech server, such as `af_bella` on one with all of Kokoro's voices |

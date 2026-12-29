@@ -6,7 +6,7 @@ import type { EngineInterface, RenderElement, RenderSurface, TextProps } from 'c
 import { CHEVRON, iconSvg } from './icons'
 import { pick } from './picks'
 import type { Now, PickName } from './picks'
-import { applyMicPause, hearChime, setVoice } from './reader'
+import { applyMediaKeys, applyMicPause, hearChime, setVoice } from './reader'
 import { COLORS, colorHex, hexColor, inkOn, VOICES, voiceName } from './state'
 import type { Highlight, Settings } from './state'
 
@@ -40,6 +40,10 @@ export function picksFor($: $, s: Settings, now: Now): Picks {
     micPause: async value => {
       await pick($, s, 'micPause', value)
       await applyMicPause($, value)
+    },
+    mediaKeys: async value => {
+      await pick($, s, 'mediaKeys', value)
+      await applyMediaKeys($, value)
     },
     // With the highlight off, a colour turns the marker on, so the colour shows.
     highlightColor: async value => {
@@ -512,6 +516,7 @@ export function settingsRows(
       picks.micPause,
       'if an app listens',
     ),
+    row('mediaKeys', 'Media keys', onOff, now.mediaKeys, picks.mediaKeys, 'F7, F8, F9 on a Mac'),
     row(
       'cues',
       'Skipped',

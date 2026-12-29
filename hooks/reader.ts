@@ -20,6 +20,10 @@
 // as for dictation, so the voice does not talk into it; the reading then holds still where it was,
 // as a pause does, to go on from there.
 //
+// The keyboard's media keys reach the service too. Play/pause pauses the reading heard, and previous
+// and next end its sentence for this side to move on from; a paused reading keeps asking the service
+// whether a key resumes or moves it.
+//
 // `$` is handed to every function rather than kept in the run: the engine reads each call on it
 // where it is spelled.
 
@@ -31,7 +35,7 @@ import { nameToSay } from './naming'
 import type { Spoken } from './language'
 import { pick, settingNow, settingsNow } from './picks'
 import { clearProblem, showProblem } from './report'
-import { call, ensureUp, isOwnServer, place, playOut, problemOf } from './service'
+import { call, ensureUp, isOwnServer, place, playOut, problemOf, stepsIn } from './service'
 import type { Answer, Problem } from './service'
 import { speedsWith, voiceFor } from './state'
 import type { Chime, Settings } from './state'
@@ -58,9 +62,10 @@ type Job = { key: string; index: number; speed: number; voice: string; resolve: 
 
 /**
  * How a sound ended: played to its end, cut short by this reading, taken by another session's,
- * stopped as a microphone started recording, or why it failed.
+ * stopped as a microphone started recording, paused or moved on from by so many sentences with the
+ * media keys, or why it failed.
  */
-type Played = 'done' | 'cancelled' | 'taken' | 'mic' | Problem
+type Played = 'done' | 'cancelled' | 'taken' | 'mic' | 'paused' | { steps: number[] } | Problem
 
 type Run = {
   s: Settings
@@ -113,6 +118,10 @@ type Run = {
   aside?: Aside
   /** Whether a sentence of it has been heard: what kept the last one silent is over. */
   isHeard: boolean
+  /** Bumped by every pause, so the wait for the media keys of an earlier one stands down. */
+  pauses: number
+  /** Whether the service was told this reading waits, paused, for the media keys. */
+  isAwaitingKeys: boolean
 }
 
 /** Something said between two sentences of a reading, by its clips; settled once it is said, or cannot be. */
@@ -189,6 +198,8 @@ export async function start(
     last: speech.length - 1,
     ended,
     end,
+    pauses: 0,
+    isAwaitingKeys: false,
     isClaimed: false,
     chime: early === null ? (options.chime ?? 'off') : 'off',
     isDeciding: options.yields === true,
@@ -252,16 +263,28 @@ function dropAside(r: Run, isSaid = false) {
   aside?.settle(isSaid)
 }
 
-/** Says a reading's aside, unless it is taken back or the reader moves on meanwhile. Gives how its last sound ended. */
+/**
+ * Says a reading's aside, unless it is taken back or the reader moves on meanwhile, with a media key
+ * too. Gives how its last sound ended.
+ */
 async function sayAside($: $, r: Run, aside: Aside): Promise<string> {
   const { token } = r
   let ended = 'done'
+  let hasSounded = false
   aside.isSounding = true
   for (const clip of aside.clips) {
     if (ended !== 'done' || r.aside !== aside || token !== r.token) break
-    ended = (await playOut($, { clip }, r.owner, r.s.player)).ended
+    const told = await playOut($, { clip }, r.owner, r.s.player)
+    ended = told.ended
+    hasSounded ||= told.isStarted
+    if (ended !== 'stepped' || token !== r.token) continue
+    // Pressed before it sounded, it was for the sentence before: this is still to be said.
+    if (!told.isStarted) aside.isSounding = false
+    await move($, told.steps)
+    if (!told.isStarted) return ended
   }
-  if (r.aside === aside) dropAside(r, !isUnheard(ended))
+  // Paused by a key before any of it sounded, it is still to be said.
+  if (r.aside === aside) dropAside(r, !isUnheard(ended) && (ended !== 'paused' || hasSounded))
   return ended
 }
 
@@ -299,11 +322,11 @@ async function decide($: $, r: Run): Promise<boolean> {
     if (isPaused(r)) return false
     // Asked with the claim, not after it, so it holds up nothing; an answer is read without it if it fails.
     const name = makeName($, r.s, nameToSay($)).catch(() => undefined)
-    const claimed = await call($, '/v1/claim', { owner: r.owner, yields: true, ignores_mic: !(await settingNow($, r.s, 'micPause')) })
+    const claimed = await call($, '/v1/claim', { owner: r.owner, yields: true, ignores_mic: !(await settingNow($, r.s, 'micPause')), takes_keys: await takesKeys($, r) })
     const isGranted = claimed.ok && claimed.data.granted === true
     if (r.isClosed || isPaused(r)) {
       // Ended or paused while it asked: a reading that does not play holds no voice.
-      if (isGranted) await call($, '/v1/release', { owner: r.owner })
+      if (isGranted) await giveBack($, r)
       return false
     }
     if (!isGranted) {
@@ -342,6 +365,9 @@ export async function toggle($: $) {
   r.word = null
   if (r.phase === 'paused') {
     r.phase = r.made.has(keyOf(r.index, r.speed, r.voice)) ? 'playing' : 'loading'
+    // A key pressed before the voice is claimed again is kept for this reading. Told first: late,
+    // it would take a pause pressed meanwhile for the one this resumes from.
+    if (r.isAwaitingKeys) await call($, '/v1/keys', { owner: r.owner, takes_keys: true, resumes: true })
     // The service may have stopped on its idle timer during a long pause: asked again, it starts.
     r.server = undefined
     void loop($, r)
@@ -350,8 +376,47 @@ export async function toggle($: $) {
     // A reading paused is picked up again by the listener: no chime announces it then.
     r.chime = 'off'
     await letGo($, r)
+    waitForKeys($, r)
   }
   await publish($, r)
+}
+
+/**
+ * While the reading is paused, asks the service whether a media key was pressed: play has it go
+ * on, previous and next move it, as the buttons do. The service holds each question until then, or
+ * for a while. It ends with the pause, or with the service: one that stopped on its idle timer has
+ * given the keys back.
+ */
+function waitForKeys($: $, r: Run) {
+  beside($, awaitKeys($, r))
+}
+
+/** What the media keys need goes on beside the reading, which does without them: why it failed goes to Claude Code's debug log. */
+function beside($: $, work: Promise<void>) {
+  void work.catch((err: unknown) => $.ui.log(`media keys: ${String(err)}`, { to: 'debug' }))
+}
+
+async function awaitKeys($: $, r: Run) {
+  r.pauses += 1
+  const { pauses, owner } = r
+  const isStill = () => !r.isClosed && isPaused(r) && r.pauses === pauses
+  if (!(await takesKeys($, r))) return
+  while (isStill()) {
+    r.isAwaitingKeys = true
+    const told = await call($, '/v1/paused', { owner, seconds: WAIT_S })
+    if (!isStill() || !told.ok) return
+    if (told.data.state === 'resume') return toggle($)
+    if (told.data.state === 'stepped') await move($, stepsIn(told.data))
+    else if (told.data.state !== 'paused') return
+  }
+}
+
+/** Moves the reading as that many presses of the buttons would, one after the other. */
+async function move($: $, steps: number[]) {
+  const r = run
+  if (r === null || steps.length === 0) return
+  const index = steps.reduce((at, by) => (at >= r.speech.length ? at : Math.max(0, at + by)), r.index)
+  await step($, index - r.index)
 }
 
 /** Moves `delta` sentences; past the last one the reading ends. */
@@ -410,6 +475,20 @@ export async function setVoice($: $, s: Settings, voice: string, hello: string, 
 export async function applyMicPause($: $, isPausing: boolean) {
   const r = run
   if (r !== null && r.isClaimed) await call($, '/v1/mic', { owner: r.owner, ignores_mic: !isPausing })
+}
+
+/** Has the media keys work the reading there is, if any, or leave it alone, as just picked. */
+export async function applyMediaKeys($: $, isOn: boolean) {
+  const r = run
+  if (r === null) return
+  if (isOn && isPaused(r)) waitForKeys($, r)
+  else if (r.isClaimed || r.isAwaitingKeys) await call($, '/v1/keys', { owner: r.owner, takes_keys: isOn })
+}
+
+/** Whether the media keys work this reading: as last picked. A voice saying hello leaves them alone. */
+async function takesKeys($: $, r: Run): Promise<boolean> {
+  if (r.id === HELLO) return false
+  return settingNow($, r.s, 'mediaKeys')
 }
 
 async function restartSentence($: $, r: Run) {
@@ -497,7 +576,9 @@ async function loop($: $, r: Run) {
       void clip($, r, r.index, r.speed, r.voice)
       const chimed = await playing($, r, token, await call($, '/v1/play', { sound, owner: r.owner, player: r.s.player }))
       if (chimed === 'taken') return void (await yieldTo($, r))
+      if (chimed === 'paused') return void (await holdStill($, r))
       if (chimed === 'mic') return void (await giveWay($, r))
+      if (typeof chimed === 'object' && 'steps' in chimed) await move($, chimed.steps)
     }
     const name = await r.name
     r.name = undefined
@@ -511,6 +592,7 @@ async function loop($: $, r: Run) {
       if (r.aside !== undefined && r.isClaimed) {
         const ended = await sayAside($, r, r.aside)
         if (ended === 'mic') return void (await giveWay($, r))
+        if (ended === 'paused') return void (await holdStill($, r))
         if (ended === 'taken' || ended === 'not-heard') return void (await yieldTo($, r))
         continue
       }
@@ -545,7 +627,12 @@ async function loop($: $, r: Run) {
       r.word = null
       if (token !== r.token || r.isClosed || played === 'cancelled') continue
       if (played === 'taken') return void (await yieldTo($, r))
+      if (played === 'paused') return void (await holdStill($, r))
       if (played === 'mic') return void (await giveWay($, r))
+      if (typeof played === 'object' && 'steps' in played) {
+        await move($, played.steps)
+        continue
+      }
       if (played !== 'done') return void (await fail($, r, played))
       if (!r.isHeard) await clearProblem($)
       r.isHeard = true
@@ -583,7 +670,13 @@ async function ready($: $, r: Run): Promise<boolean> {
 
 /** Takes the voice for this reading, over any other session's; false when the service could not be asked, and the reading has ended. */
 async function claim($: $, r: Run): Promise<boolean> {
-  const claimed = await call($, '/v1/claim', { owner: r.owner, yields: false, ignores_mic: !(await settingNow($, r.s, 'micPause')) })
+  const claimed = await call($, '/v1/claim', {
+    owner: r.owner,
+    yields: false,
+    ignores_mic: !(await settingNow($, r.s, 'micPause')),
+    takes_keys: await takesKeys($, r),
+    ...(r.id === HELLO ? { keeps_keys: true } : {}),
+  })
   if (!claimed.ok) {
     if (r.isClosed) return false
     if (claimed.code === 'mic') await giveWay($, r)
@@ -593,11 +686,18 @@ async function claim($: $, r: Run): Promise<boolean> {
   // Stopped or paused while it asked: the voice it was given goes back at once, so it holds no
   // one else's turn. Resuming asks again.
   if (r.isClosed || isPaused(r)) {
-    await call($, '/v1/release', { owner: r.owner })
+    await giveBack($, r)
     return false
   }
   r.isClaimed = true
+  r.isAwaitingKeys = false
   return true
+}
+
+/** Gives back a voice granted too late, which also ends the wait for the media keys: a paused reading waits anew. */
+async function giveBack($: $, r: Run) {
+  await call($, '/v1/release', { owner: r.owner })
+  if (isPaused(r) && !r.isClosed) waitForKeys($, r)
 }
 
 /**
@@ -607,7 +707,7 @@ async function claim($: $, r: Run): Promise<boolean> {
 async function playing($: $, r: Run, token: number, started: Answer, words: readonly number[] = []): Promise<Played> {
   if (!started.ok) {
     if (started.code === 'not-heard') return 'taken'
-    return started.code === 'mic' ? 'mic' : problemOf(started, 'sound-failed')
+    return started.code === 'mic' || started.code === 'paused' ? started.code : problemOf(started, 'sound-failed')
   }
   const id = String(started.data.play ?? '')
   let state = String(started.data.state ?? '')
@@ -627,7 +727,8 @@ async function playing($: $, r: Run, token: number, started: Answer, words: read
   }
   if (token !== r.token || r.isClosed) return 'cancelled'
   if (state === 'done') return 'done'
-  if (state === 'mic') return 'mic'
+  if (state === 'mic' || state === 'paused') return state
+  if (state === 'stepped' && last.ok) return { steps: stepsIn(last.data) }
   // Stopped from outside this reading: another session's, or the service stopping for an update.
   if (state === 'taken' || state === 'stopped') return 'taken'
   return problemOf(last, 'sound-failed')
@@ -638,12 +739,18 @@ async function playing($: $, r: Run, token: number, started: Answer, words: read
  * there. An update ends instead, so the next one is read: its button reads on from its place.
  */
 async function yieldTo($: $, r: Run) {
-  if (r.isClosed) return
   if (r.isUpdate) return close($, r)
+  await holdStill($, r)
+}
+
+/** The voice is no longer this reading's, which holds still where it was, as when a media key pauses it. */
+async function holdStill($: $, r: Run) {
+  if (r.isClosed) return
   r.token += 1
   r.word = null
   r.isClaimed = false
   r.phase = 'paused'
+  waitForKeys($, r)
   await publish($, r)
 }
 
@@ -858,9 +965,11 @@ async function hush($: $, r: Run) {
 async function letGo($: $, r: Run) {
   // Paused or stopped while an aside was being said: the person is there, and has heard it.
   dropAside(r, r.aside?.isSounding)
-  const wasClaimed = r.isClaimed
+  // One that waited, paused, for the media keys lets them go too.
+  const wasKnown = r.isClaimed || r.isAwaitingKeys
   r.isClaimed = false
-  if (wasClaimed) await call($, '/v1/release', { owner: r.owner })
+  r.isAwaitingKeys = false
+  if (wasKnown) await call($, '/v1/release', { owner: r.owner })
 }
 
 /**

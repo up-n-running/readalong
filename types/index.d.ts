@@ -93,6 +93,8 @@ export type Now = {
   alert: boolean
   chime: 'rise' | 'ripple' | 'chord' | 'off'
   micPause: boolean
+  /** Whether the keyboard's media keys work the reading. */
+  mediaKeys: boolean
   cues: boolean
   /** How a long reply is shown while read. Kept as last switched, in the player or a terminal's settings: no `/config` value stands behind it. */
   view: 'window' | 'whole'

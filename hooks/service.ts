@@ -129,13 +129,20 @@ export function problemOf(answer: Answer, otherwise: ProblemName): Problem {
 }
 
 /** Plays a clip or a chime for `owner` to its end. Gives how it ended, as /v1/wait says it, or the code it was refused with; and the problem, where it was one. */
-export async function playOut($: $, what: { clip: string } | { sound: string; overlay: true }, owner: string, player: string): Promise<{ ended: string; problem?: Problem }> {
+export async function playOut($: $, what: { clip: string } | { sound: string; overlay: true }, owner: string, player: string): Promise<{ ended: string; isStarted: boolean; steps: number[]; problem?: Problem }> {
   let now = await call($, '/v1/play', { ...what, owner, player })
+  const isStarted = now.ok && now.data.state !== 'stepped'
   const play = now.ok ? now.data.play : undefined
   while (now.ok && now.data.state === 'playing') now = await call($, '/v1/wait', { play, owner, seconds: 15 })
   const ended = now.ok ? String(now.data.state) : now.code
-  const isFailed = now.ok ? ended === 'failed' : ended !== 'mic' && ended !== 'not-heard'
-  return isFailed ? { ended, problem: problemOf(now, 'sound-failed') } : { ended }
+  const told = { ended, isStarted, steps: now.ok ? stepsIn(now.data) : [] }
+  const isFailed = now.ok ? ended === 'failed' : ended !== 'mic' && ended !== 'not-heard' && ended !== 'paused'
+  return isFailed ? { ...told, problem: problemOf(now, 'sound-failed') } : told
+}
+
+/** The moves the service says were pressed on the keyboard: 1 on, -1 back. */
+export function stepsIn(data: Record<string, unknown>): number[] {
+  return Array.isArray(data.steps) ? data.steps.filter(by => by === 1 || by === -1) : []
 }
 
 type Health = { status: number; isOurs: boolean; isReady: boolean; protocol: number; hasModel: boolean }

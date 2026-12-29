@@ -298,8 +298,8 @@ test('in the editor the choice in force has a dot, named Selected, and a pick ch
     })
   const isRight = async () => {
     for (const { word, isChosen, hasDot, width } of await choices()) expect([word, hasDot, width]).toEqual([word, isChosen, 0])
-    // Auto-read, chime, voice, highlight, follow, unread, alert, microphone, skipped.
-    expect((await choices()).filter(({ hasDot }) => hasDot)).toHaveLength(9)
+    // Auto-read, chime, voice, highlight, follow, unread, alert, microphone, media keys, skipped.
+    expect((await choices()).filter(({ hasDot }) => hasDot)).toHaveLength(10)
   }
   await isRight()
   const words = (await choices()).map(({ word }) => word)

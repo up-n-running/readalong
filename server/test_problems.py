@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # What the service says that is no problem to tell: the plugin deals with each by itself.
-HANDLED = {'mic', 'not-heard', 'token', 'loading', 'no-model', 'unknown-sound', 'unknown-clip', 'unknown-play', 'unknown-language'}
+HANDLED = {'mic', 'not-heard', 'paused', 'token', 'loading', 'no-model', 'unknown-sound', 'unknown-clip', 'unknown-play', 'unknown-language'}
 # How many places in the plugin drop an error without a word. It may only go down: an error is told, or logged.
 DROPPED = 32
 

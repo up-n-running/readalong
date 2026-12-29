@@ -56,6 +56,11 @@ function fakeMachine(on: On, clock: MockClock, options: { isInstalled?: boolean;
     otherEnds: () => {
       heardOwner = null
     },
+    /** The keyboard's play/pause key pauses the reading heard. */
+    pressPause: () => {
+      if (current !== null) finish(current, 'paused')
+      heardOwner = null
+    },
     setMic: (isOn: boolean) => {
       isMicOn = isOn
       if (!isOn || heardOwner === null) return
@@ -456,23 +461,26 @@ test('while a reply is read by hand, or held paused, updates are passed over, an
   await ui.unmount()
 })
 
-test('an update paused holds still: the newest is read once it is resumed and over', ALL, async ($, on) => {
-  const clock = mock.clock(on)
-  const host = fakeMachine(on, clock)
-  await begin($)
-  await update($, host, U1)
-  const ui = await $.ui.mount(block('msg-1', U1))
-  await clock.advance(300)
-  await press(ui, 'read')
-  await update($, host, U2)
-  await update($, host, U3)
-  await clock.advance(5000)
-  expect(host.played).toEqual([U1])
-  await press(ui, 'read')
-  await clock.advance(3000)
-  expect(host.played).toEqual([U1, U1, U3])
-  await ui.unmount()
-})
+for (const by of ['its button', 'the media key'] as const) {
+  test(`an update paused with ${by} holds still: the newest is read once it is resumed and over`, ALL, async ($, on) => {
+    const clock = mock.clock(on)
+    const host = fakeMachine(on, clock)
+    await begin($)
+    await update($, host, U1)
+    const ui = await $.ui.mount(block('msg-1', U1))
+    await clock.advance(300)
+    if (by === 'its button') await press(ui, 'read')
+    else host.pressPause()
+    await update($, host, U2)
+    await update($, host, U3)
+    await clock.advance(5000)
+    expect(host.played).toEqual([U1])
+    await press(ui, 'read')
+    await clock.advance(3000)
+    expect(host.played).toEqual([U1, U1, U3])
+    await ui.unmount()
+  })
+}
 
 test('a microphone ends the update, and none is read while it records; the next one after is', ALL, async ($, on) => {
   const clock = mock.clock(on)

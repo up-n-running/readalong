@@ -26,12 +26,20 @@ in DIR/token, readable by the user alone):
                             in English whatever `lang` is, as [from, to) pairs of word numbers
     POST /v1/play           {clip | sound, owner, player?, overlay?} -> {play}, once it sounds;
                             `sound` is a chime: rise, ripple or chord
-    POST /v1/wait           {play, seconds} -> {state}: playing, done, stopped, taken, mic or failed
+    POST /v1/wait           {play, seconds} -> {state, steps?}: playing, done, stopped, taken, mic,
+                            paused or stepped (by the media keys: each of `steps` is 1 on or
+                            -1 back) or failed
     POST /v1/stop           {owner}: stops what `owner` is playing
-    POST /v1/claim          {owner, yields, ignores_mic?} -> {granted, reason?}: makes `owner` the
-                            reading that is heard
+    POST /v1/claim          {owner, yields, ignores_mic?, takes_keys?, keeps_keys?} -> {granted,
+                            reason?}: makes `owner` the reading that is heard; one that `keeps_keys`
+                            is soon said, as an alert, and leaves the media keys with a reading paused
     POST /v1/mic            {owner, ignores_mic}: whether `owner`, if it is the reading heard,
                             ignores the microphone from now on; it never takes the voice
+    POST /v1/keys           {owner, takes_keys, resumes?}: the same for the keyboard's media keys;
+                            with `resumes`, `owner` was paused and goes on by itself
+    POST /v1/paused         {owner, seconds} -> {state, steps?}: `owner` is paused, and waits for
+                            the media keys: resume or stepped once one is pressed, over when the
+                            reading went on or ended without them, else paused, to be asked again
     POST /v1/release        {owner}: `owner` is no longer heard (paused, or over)
     POST /v1/session        {session, open}: a Claude Code session is open (said every 30 s), or closed
     POST /v1/shutdown       stops the service
@@ -42,6 +50,12 @@ it does not talk into what is being recorded. One started while the microphone a
 is read; an answer read automatically (`yields`) is not, with reason `mic`. A reading claimed with
 `ignores_mic` is read whatever records. macOS's own dictation counts too, by what it announces
 (MacDictation).
+
+The keyboard's media keys, and a headset's, work a reading claimed with `takes_keys` (MediaKeys):
+play/pause pauses it and resumes it, previous and next go back and on a sentence. To the system
+the voice is then a music player: it has the keys while such a reading is heard or waits paused,
+and gives them back once there is none. A reading they pause ends its sound as `paused`,
+and one they move ends it as `stepped`.
 
 It says one short warm-up sentence to itself so the first real request is quick. It lives no
 longer than the Claude Code sessions that use it: each one says it is open every 30 seconds
@@ -105,6 +119,16 @@ BROKEN_S = 60.0
 DICTATION_HOLD_S = 60.0
 # How often the microphone is looked at while a reading is heard, in seconds.
 MIC_EVERY_S = 0.3
+# How long a paused reading that stopped asking after the media keys still counts as waiting for
+# them: longer than it takes to ask again, or to first ask once a key has paused it.
+PAUSED_S = 5.0
+
+# How long one that resumes may take to be heard, making its sentence first, with presses kept for it.
+RESUME_S = 30.0
+
+# How long a paused reading keeps the media keys, after the last press that moved it: as long as a
+# voice with nothing to read stays up. One forgotten would keep them from the music for good.
+KEPT_S = 30 * 60.0
 # A session that has not said it is open for this long has gone (closed without saying so, or killed).
 SESSION_TTL_S = 90.0
 # How long the voice waits after the last session went before it exits: a session opened again
@@ -286,10 +310,64 @@ class Play:
         # Which problem kept it from being heard, by its name in hooks/problems.ts.
         self.code = ''
         self.proc: subprocess.Popen[bytes] | None = None
-        # Why it was stopped, once it has been asked to: 'stopped', 'taken' or 'mic'.
+        # Why it was stopped, once it has been asked to: 'stopped', 'taken', 'mic', 'paused' or 'stepped'.
         self.stop_as: str | None = None
         self.started = threading.Event()
         self.done = threading.Event()
+
+
+class Paused:
+    """A reading that is paused, and waits for the media keys (Voice.wait_for_keys)."""
+
+    def __init__(self, steps: list[int] | None = None) -> None:
+        self.began = self.seen = time.monotonic()
+        # The questions of its session in flight, and the number of the last: only that one is told.
+        self.asking = 0
+        self.turn = 0
+        # 'paused'; 'resuming' from the press that resumes it until it is heard; 'over' once it went
+        # on or ended without the keys.
+        self.state = 'paused'
+        # Whether its session knows it resumes, and whether a press since then pauses it again.
+        self.is_told = False
+        self.pauses = False
+        # The sentences to move by that its session was not told of yet: 1 on, -1 back, as pressed.
+        self.steps = steps or []
+        self.told = threading.Event()
+        if self.steps:
+            self.told.set()
+
+    def is_quiet(self) -> bool:
+        """Whether its session has not asked for longer than it takes one that is still there."""
+        return self.asking == 0 and time.monotonic() - self.seen >= (RESUME_S if self.state == 'resuming' else PAUSED_S)
+
+    def has_keys(self) -> bool:
+        return self.state == 'resuming' or self.left() > 0
+
+    def left(self) -> float:
+        """The seconds it keeps the keys for yet."""
+        return self.began + KEPT_S - time.monotonic()
+
+    def press(self, key: str) -> None:
+        """`toggle`, `play` or `pause`. The one that resumes it can be taken back until its session is told."""
+        if self.is_told:
+            self.pauses = not self.pauses if key == 'toggle' else key == 'pause'
+        elif self.state == 'paused' and key != 'pause':
+            self.state = 'resuming'
+            self.seen = time.monotonic()
+            self.told.set()
+        elif self.state == 'resuming' and key != 'play':
+            self.state = 'paused'
+            if not self.steps:
+                self.told.clear()
+
+    def move(self, by: int) -> None:
+        self.steps.append(by)
+        self.began = time.monotonic()
+        self.told.set()
+
+    def end(self) -> None:
+        self.state = 'over'
+        self.told.set()
 
 
 class Voice:
@@ -320,6 +398,13 @@ class Voice:
         self.is_dictating = False
         # Whether this Mac announces StoppedListening: some never do.
         self.has_stopped = False
+        # Whether the media keys work the reading heard, the moves pressed (1 on, -1 back) that its
+        # session was not told of yet, and the readings paused, the one paused last at the end.
+        self.takes_keys = False
+        # Whether what is heard is no reading but soon said, as an alert: the keys work one that is paused all the same.
+        self.keeps_keys = False
+        self.steps: list[int] = []
+        self.paused: OrderedDict[str, Paused] = OrderedDict()
         self.seen = 0.0
         self.asking: dict[str, int] = {}
         self.broken: dict[str, float] = {}
@@ -334,11 +419,12 @@ class Voice:
             return True
         return self.asking.get(other, 0) > 0 or time.monotonic() - self.seen < STALE_S
 
-    def claim(self, owner: str, yields: bool, ignores_mic: bool = False) -> tuple[bool, str]:
+    def claim(self, owner: str, yields: bool, ignores_mic: bool = False, takes_keys: bool = False, keeps_keys: bool = False) -> tuple[bool, str]:
         """
         Makes `owner` the reading heard; with `yields`, only when no other reading is (reason
         `heard`) and no microphone records nor macOS's dictation holds it (reason `mic`), unless it
-        `ignores_mic`.
+        `ignores_mic`. With `takes_keys`, the media keys work it; with `keeps_keys`, they go on
+        working a reading that is paused.
         """
         if yields and not ignores_mic and self.mic() is True:
             return False, 'mic'
@@ -350,10 +436,20 @@ class Voice:
                 return False, 'mic'
             if yields and self._is_other_heard(owner):
                 return False, 'heard'
+            resumed = self._end_pause(owner)
+            if resumed is not None and resumed.pauses and takes_keys:
+                # Pressed to pause again before it was heard: its next sound is refused as `paused`,
+                # and it stops none that is heard now.
+                self.paused[owner] = Paused(resumed.steps)
+                return True, ''
             if self.current is not None and self.current.owner != owner:
                 self._end(self.current, 'taken')
+            if self.owner != owner or not takes_keys:
+                self.steps = resumed.steps if resumed is not None and takes_keys else []
             self.owner = owner
             self.ignores_mic = ignores_mic
+            self.takes_keys = takes_keys
+            self.keeps_keys = keeps_keys
             self.seen = time.monotonic()
             return True, ''
 
@@ -365,6 +461,7 @@ class Voice:
 
     def release(self, owner: str) -> None:
         with self.lock:
+            self._end_pause(owner)
             if self.current is not None and self.current.owner == owner:
                 self._end(self.current, 'stopped')
             if self.owner == owner:
@@ -459,6 +556,131 @@ class Voice:
         if said == 'WillStartListening':
             self.hush()
 
+    # The media keys ------------------------------------------------------------------------
+
+    def heed_keys(self, owner: str, takes_keys: bool, resumes: bool = False) -> None:
+        """
+        Whether the keys work `owner` from now on; it never takes the voice. One that `resumes`
+        does so without them, and claims the voice once it has a sentence to play: a press before
+        that is kept for it.
+        """
+        with self.lock:
+            if self.owner == owner and not resumes:
+                self.takes_keys = takes_keys
+            paused = self.paused.get(owner)
+            if paused is None:
+                return
+            if not takes_keys:
+                self._end_pause(owner)
+            elif resumes and paused.state == 'paused':
+                paused.press('play')
+                paused.is_told = True
+                self.paused.move_to_end(owner)  # the keys now work this one
+
+    def keys_state(self) -> str:
+        """What the keys have to work: a reading heard (`playing`), one paused (`paused`), or nothing (`none`)."""
+        with self.lock:
+            if self._is_heard() and not self.keeps_keys:
+                return 'playing' if self.takes_keys else 'none'
+            paused = self._paused_last()
+            if paused is None:
+                return 'none'
+            return 'playing' if paused.state == 'resuming' and not paused.pauses else 'paused'
+
+    def press(self, key: str) -> None:
+        """
+        A key was pressed: `toggle`, or `play` or `pause` alone, as a headset sends; `previous` or
+        `next`. It pauses or moves the reading heard, else resumes or moves the one paused last,
+        whichever session's they are.
+        """
+        by = {'previous': -1, 'next': 1}.get(key, 0)
+        with self.lock:
+            if self._is_heard() and not self.keeps_keys:
+                if not self.takes_keys:
+                    return
+                if by != 0:
+                    # Its session is told as its sound ends, or as it asks to play the next.
+                    self.steps.append(by)
+                    if self.current is not None:
+                        self._end(self.current, 'stepped')
+                elif key != 'play':
+                    owner = self.owner or (self.current.owner if self.current is not None else '')
+                    if self.current is not None:
+                        self._end(self.current, 'paused')
+                    self._pause(owner)
+                return
+            paused = self._paused_last()
+            if paused is None:
+                return
+            if by != 0:
+                paused.move(by)
+            else:
+                paused.press(key)
+
+    def steps_of(self, owner: str) -> list[int]:
+        """The moves pressed for `owner` since this was last asked."""
+        with self.lock:
+            if self.owner != owner:
+                return []
+            steps, self.steps = self.steps, []
+            return steps
+
+    def wait_for_keys(self, owner: str, seconds: float) -> tuple[str, list[int]]:
+        """Waits as long as `seconds` for a key to resume or move `owner`, which is paused: how it stands then, and the moves."""
+        with self.lock:
+            if self.owner == owner:
+                return 'over', []
+            paused = self.paused.setdefault(owner, Paused())
+            paused.asking += 1
+            paused.turn += 1
+            turn = paused.turn
+        paused.told.wait(max(0.0, min(seconds, MAX_WAIT_S, paused.left())))
+        with self.lock:
+            paused.asking -= 1
+            paused.seen = time.monotonic()
+            if paused.state == 'over' or paused.is_told or (paused.state == 'paused' and paused.left() <= 0):
+                return 'over', []
+            if paused.turn != turn:
+                return 'paused', []
+            # A move is told before a resume pressed after it, which the next question then hears.
+            if paused.steps:
+                steps, paused.steps = paused.steps, []
+                if paused.state == 'paused':
+                    paused.told.clear()
+                return 'stepped', steps
+            if paused.state == 'resuming':
+                paused.is_told = True
+                return 'resume', []
+            return 'paused', []
+
+    def _is_heard(self) -> bool:
+        """Whether a reading is heard, and not one that is paused while its sound still ends. The lock is held."""
+        return self._is_reading() and (self.owner is not None or self.current is None or self.current.stop_as is None)
+
+    def _pause(self, owner: str) -> None:
+        """
+        Pauses `owner` for a key. It waits for the keys from now, so a second press is not lost
+        before its session asks; nor is a move pressed just before this. The lock is held.
+        """
+        self.owner = None
+        self.paused.pop(owner, None)  # so that it is the last
+        self.paused[owner] = Paused(self.steps)
+        self.steps = []
+
+    def _paused_last(self) -> Paused | None:
+        """The reading paused last of those the keys still work. The lock is held."""
+        # Those whose session ended without saying so go; one still making a sentence is there.
+        for owner in [o for o, p in self.paused.items() if p.is_quiet() and o not in self.asking]:
+            del self.paused[owner]
+        return next((p for p in reversed(self.paused.values()) if p.has_keys()), None)
+
+    def _end_pause(self, owner: str) -> Paused | None:
+        """`owner` goes on, or has ended: the keys no longer work it as paused. The lock is held."""
+        paused = self.paused.pop(owner, None)
+        if paused is not None:
+            paused.end()
+        return paused
+
     # Playing -------------------------------------------------------------------------------
 
     def play(self, path: Path, seconds: float, owner: str, wanted: str, overlay: bool) -> Play:
@@ -475,7 +697,13 @@ class Voice:
                 raise Refused(409, 'a microphone started recording, which stopped this reading', 'mic')
             if not overlay:
                 if self.owner != owner:
+                    if owner in self.paused:
+                        raise Refused(409, 'a media key paused this reading', 'paused')
                     raise Refused(409, 'another reading is being heard', 'not-heard')
+                if self.steps:
+                    # Pressed between two sentences: the reading moves before the next one sounds.
+                    play.state = 'stepped'
+                    return play
                 if self.current is not None:
                     self._end(self.current, 'stopped')
                 self.current = play
@@ -860,21 +1088,433 @@ class MacDictation:
         """Takes what is announced for SLICE_S; how the run loop ended."""
         return self.foundation.CFRunLoopRunInMode(self.mode, self.SLICE_S, 0)
 
-    def listen(self, stopped: threading.Event) -> None:
-        """Listens until `stopped`, or until there is nothing to listen to, which would otherwise spin."""
+    def listen(self, stopped: threading.Event, between: Callable[[], None] = lambda: None) -> None:
+        """
+        Listens until `stopped`, or until there is nothing to listen to, which would otherwise
+        spin; calls `between` after each slice, for what else the main thread does.
+        """
         while not stopped.is_set():
             if self._slice() == self.FINISHED:
                 return log("macOS's dictation cannot be listened for; it will not pause a reading")
+            between()
 
 
-def listen_for_dictation(heed: Callable[[str], None], stopped: threading.Event) -> None:
+def listen_for_dictation(heed: Callable[[str], None], stopped: threading.Event, between: Callable[[], None] = lambda: None) -> None:
     """On macOS, tells `heed` what dictation announces until `stopped`. Returns early where it cannot."""
     if sys.platform != 'darwin' or os.environ.get('READALONG_MIC') == 'off':
         return
     try:
-        MacDictation(heed).listen(stopped)
+        MacDictation(heed).listen(stopped, between)
     except Exception as err:  # the voice reads on without it
         log(f"macOS's dictation cannot be listened for ({err}); it will not pause a reading")
+
+
+# --------------------------------------------------------------------------------------------
+# The media keys
+# --------------------------------------------------------------------------------------------
+
+
+class MediaKeys:
+    """
+    The keyboard's play/pause, previous and next keys, a headset's buttons, and the system's own
+    playback controls, had the way a music player has them: by telling the system that something
+    plays. The system gives them to the player used last, so the voice says so only while they
+    have a reading to work, and an app that plays music has them back after.
+    """
+
+    def __init__(self, press: Callable[[str], None]) -> None:
+        self.press = press
+        self.system: SystemKeys | None = None
+        self.is_missing = False
+        self.was_none = False
+
+    def look(self, state: str) -> None:
+        """Takes the keys or gives them back, as Voice.keys_state says; on the main thread, twice a second."""
+        # Nothing is loaded for a voice that never reads.
+        if self.is_missing or (self.system is None and state == 'none'):
+            return
+        # Given back at the second look that finds nothing to work: a reading paused by its button
+        # lets the voice go a moment before it waits for the keys.
+        is_passing = state == 'none' and not self.was_none
+        self.was_none = state == 'none'
+        if is_passing:
+            return
+        try:
+            if self.system is None:
+                self.system = system_keys(self.press)
+            self.system.show(state)
+        except Exception as err:  # the voice reads on without it
+            self.is_missing = True
+            log(f'the media keys cannot be used here ({err})')
+
+
+# What plays, as the system's playback controls show it. macOS knows the two by these very names
+# (MPMediaItemPropertyTitle and MPMediaItemPropertyArtist).
+SHOWN_AS = {'title': "Claude's reply", 'artist': 'readalong'}
+
+
+class SystemKeys:
+    """How one system hands out the media keys. This one never does."""
+
+    def show(self, state: str) -> None:
+        """Says what plays, `playing`, `paused` or `none`; called often, mostly with nothing new."""
+
+
+def system_keys(press: Callable[[str], None]) -> SystemKeys:
+    wanted = os.environ.get('READALONG_KEYS', '')
+    if wanted == 'off':
+        return SystemKeys()
+    if wanted.startswith('file:'):  # for tests
+        return FileKeys(Path(wanted[len('file:'):]), press)
+    if sys.platform == 'darwin':
+        return MacKeys(press)
+    if sys.platform == 'linux':
+        return LinuxKeys(press)
+    if IS_WINDOWS:
+        return WindowsKeys(press)
+    return SystemKeys()
+
+
+class FileKeys(SystemKeys):
+    """For tests: what is said to play is written to a file, and a key named in one beside it is pressed."""
+
+    def __init__(self, path: Path, press: Callable[[str], None]) -> None:
+        self.path = path
+        self.pressed = path.with_suffix('.pressed')
+        self.press = press
+
+    def show(self, state: str) -> None:
+        self.path.write_text(state)
+        if self.pressed.exists():
+            key = self.pressed.read_text()
+            self.pressed.unlink()
+            self.press(key)
+
+
+class MacKeys(SystemKeys):
+    """
+    macOS's, through MediaPlayer. A press reaches the main thread while its run loop runs, which
+    MacDictation's does nearly always, and `show` does for a moment.
+    """
+
+    COMMANDS = {
+        'togglePlayPauseCommand': 'toggle',
+        'playCommand': 'play',
+        'pauseCommand': 'pause',
+        'previousTrackCommand': 'previous',
+        'nextTrackCommand': 'next',
+    }
+    STATES = {'playing': 1, 'paused': 2, 'none': 3}  # MPNowPlayingPlaybackState
+
+    def __init__(self, press: Callable[[str], None]) -> None:
+        import ctypes
+
+        self.ctypes = ctypes
+        pointer = ctypes.c_void_p
+        self.objc = objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        for name, answer, takes in (
+            ('objc_getClass', pointer, [ctypes.c_char_p]),
+            ('sel_registerName', pointer, [ctypes.c_char_p]),
+            ('objc_allocateClassPair', pointer, [pointer, ctypes.c_char_p, ctypes.c_size_t]),
+            ('objc_registerClassPair', None, [pointer]),
+            ('class_addMethod', ctypes.c_bool, [pointer, pointer, pointer, ctypes.c_char_p]),
+            ('objc_autoreleasePoolPush', pointer, []),
+            ('objc_autoreleasePoolPop', None, [pointer]),
+        ):
+            getattr(objc, name).restype, getattr(objc, name).argtypes = answer, takes
+        ctypes.CDLL('/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer')
+        self.foundation = cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+        cf.CFRunLoopRunInMode.restype = ctypes.c_int32
+        cf.CFRunLoopRunInMode.argtypes = [pointer, ctypes.c_double, ctypes.c_ubyte]
+        self.mode = pointer.in_dll(cf, 'kCFRunLoopDefaultMode')
+
+        # An Objective-C object with a method for each command: what MediaPlayer calls.
+        method = ctypes.CFUNCTYPE(ctypes.c_long, pointer, pointer, pointer)
+
+        def pressed(key: str) -> Any:
+            def called(target: int, selector: int, event: int) -> int:
+                press(key)
+                return 0  # MPRemoteCommandHandlerStatusSuccess
+
+            return method(called)
+
+        self.methods = {key: pressed(key) for key in self.COMMANDS.values()}  # kept: Objective-C does not hold on to them
+        kind = objc.objc_allocateClassPair(objc.objc_getClass(b'NSObject'), b'ReadalongMediaKeys', 0)
+        for key, called in self.methods.items():
+            objc.class_addMethod(kind, self._selector(f'{key}:'), ctypes.cast(called, pointer), b'q@:@')
+        objc.objc_registerClassPair(kind)
+        self.target = self._send(self._send(kind, 'alloc'), 'init')
+        self.center = self._send(objc.objc_getClass(b'MPRemoteCommandCenter'), 'sharedCommandCenter')
+        self.playing = self._send(objc.objc_getClass(b'MPNowPlayingInfoCenter'), 'defaultCenter')
+        if not (self.target and self.center and self.playing):
+            raise OSError('MediaPlayer did not load')
+        self.shown = 'none'
+
+    def _selector(self, name: str) -> int:
+        return self.objc.sel_registerName(name.encode())
+
+    def _send(self, to: int, name: str, *values: Any) -> Any:
+        """Sends an Objective-C message whose values are objects, selectors or whole numbers."""
+        pointer, number = self.ctypes.c_void_p, self.ctypes.c_long
+        kinds = [number if isinstance(value, Number) else pointer for value in values]
+        send = self.ctypes.CFUNCTYPE(pointer, pointer, pointer, *kinds)(('objc_msgSend', self.objc))
+        return send(to, self._selector(name), *values)
+
+    def _text(self, said: str) -> int:
+        return self._send(self.objc.objc_getClass(b'NSString'), 'stringWithUTF8String:', self.ctypes.c_char_p(said.encode()))
+
+    def show(self, state: str) -> None:
+        self.foundation.CFRunLoopRunInMode(self.mode, 0, 0)
+        if state == self.shown:
+            return
+        pool = self.objc.objc_autoreleasePoolPush()
+        try:
+            if self.shown == 'none':
+                for command, key in self.COMMANDS.items():
+                    self._send(self._send(self.center, command), 'addTarget:action:', self.target, self._selector(f'{key}:'))
+                info = self._send(self.objc.objc_getClass(b'NSMutableDictionary'), 'dictionary')
+                for name, said in SHOWN_AS.items():
+                    self._send(info, 'setObject:forKey:', self._text(said), self._text(name))
+                self._send(self.playing, 'setNowPlayingInfo:', info)
+            elif state == 'none':
+                # In this order: stopped with its commands still there, it would keep the keys.
+                for command in self.COMMANDS:
+                    self._send(self._send(self.center, command), 'removeTarget:', self.target)
+                self._send(self.playing, 'setNowPlayingInfo:', None)
+            self._send(self.playing, 'setPlaybackState:', Number(self.STATES[state]))
+            self.shown = state
+        finally:
+            self.objc.objc_autoreleasePoolPop(pool)
+
+
+class LinuxKeys(SystemKeys):
+    """
+    Linux desktops', through MPRIS: a player is a name on the user's D-Bus, and the desktop calls
+    its methods when the key is pressed. The name is there only while there is a reading, so the
+    desktop lists no player that has nothing to play.
+    """
+
+    NAME = 'org.mpris.MediaPlayer2.readalong'
+    PATH = '/org/mpris/MediaPlayer2'
+    PLAYER = 'org.mpris.MediaPlayer2.Player'
+    PROPERTIES = 'org.freedesktop.DBus.Properties'
+    METHODS = {
+        'PlayPause': 'toggle',
+        'Play': 'play',
+        'Pause': 'pause',
+        'Stop': 'pause',
+        'Previous': 'previous',
+        'Next': 'next',
+    }
+    # What it cannot do, and says it cannot (CanSeek), but a desktop may ask all the same.
+    IGNORED = ('Seek', 'SetPosition', 'OpenUri', 'Raise', 'Quit')
+    # Cinnamon and MATE leave the keys with whichever player opened first, unless one asks for
+    # them; they then say which key was pressed. There `Play` is the play/pause key.
+    KEEPERS = ('org.gnome.SettingsDaemon', 'org.mate.SettingsDaemon')
+    KEYS = {'Play': 'toggle', 'Pause': 'pause', 'Stop': 'pause', 'Previous': 'previous', 'Next': 'next'}
+    STATUS = {'playing': 'Playing', 'paused': 'Paused', 'none': 'Stopped'}
+    TURN_S = 0.2
+
+    def __init__(self, press: Callable[[str], None]) -> None:
+        import jeepney  # noqa: F401  said to be missing now, rather than at the first reading
+
+        self.press = press
+        self.state = 'none'
+        self.thread: threading.Thread | None = None
+        self.error: Exception | None = None
+
+    def show(self, state: str) -> None:
+        if self.error is not None:
+            raise self.error
+        self.state = state
+        if state != 'none' and (self.thread is None or not self.thread.is_alive()):
+            self.thread = threading.Thread(target=self._be_a_player, daemon=True)
+            self.thread.start()
+
+    def _be_a_player(self) -> None:
+        try:
+            from jeepney import DBusAddress, MessageType, message_bus, new_signal
+            from jeepney.io.blocking import open_dbus_connection
+
+            with open_dbus_connection(bus='SESSION') as bus:
+                # Another voice's, on a port of its own, has the plain name: then one of its own, as MPRIS asks.
+                for name in (self.NAME, f'{self.NAME}.instance{os.getpid()}'):
+                    if bus.send_and_get_reply(message_bus.RequestName(name, 4), timeout=5).body[0] == 1:  # 4: do not queue
+                        break
+                for keeper in self.KEEPERS:
+                    self._ask_for_the_keys(bus, keeper)
+                shown = self.state
+                while (state := self.state) != 'none':
+                    if state != shown:
+                        shown = state
+                        changed = (self.PLAYER, {'PlaybackStatus': ('s', self.STATUS[state])}, [])
+                        bus.send(new_signal(DBusAddress(self.PATH, interface=self.PROPERTIES), 'PropertiesChanged', 'sa{sv}as', changed))
+                    try:
+                        said = bus.receive(timeout=self.TURN_S)
+                    except TimeoutError:
+                        continue
+                    if said.header.message_type == MessageType.method_call:
+                        bus.send(self._answer(said))
+                    elif said.header.message_type == MessageType.signal and said.body and said.body[0] == self.NAME:
+                        if (key := self.KEYS.get(said.body[1])) is not None:
+                            self.press(key)
+        except Exception as err:  # no desktop session, as over SSH
+            self.error = err
+
+    def _ask_for_the_keys(self, bus: Any, keeper: str) -> None:
+        """Asks a desktop that has a `keeper` of the keys for them, until this connection closes."""
+        from jeepney import DBusAddress, MatchRule, MessageFlag, message_bus, new_method_call
+
+        interface = f'{keeper}.MediaKeys'
+        # Cinnamon tells the one that asked; MATE tells everyone who listens.
+        bus.send(message_bus.AddMatch(MatchRule(type='signal', interface=interface, member='MediaPlayerKeyPressed')))
+        address = DBusAddress('/' + interface.replace('.', '/'), bus_name=keeper, interface=interface)
+        asked = new_method_call(address, 'GrabMediaPlayerKeys', 'su', (self.NAME, 0))
+        asked.header.flags = MessageFlag.no_reply_expected | MessageFlag.no_auto_start
+        bus.send(asked)
+
+    def _answer(self, said: Any) -> Any:
+        """Does what a method call asks, and answers it."""
+        from jeepney import HeaderFields, new_error, new_method_return
+
+        fields = said.header.fields
+        interface, method = fields.get(HeaderFields.interface), fields.get(HeaderFields.member)
+        if interface == self.PROPERTIES and method == 'GetAll':
+            return new_method_return(said, 'a{sv}', (self._properties().get(said.body[0], {}),))
+        if interface == self.PROPERTIES and method == 'Get':
+            value = self._properties().get(said.body[0], {}).get(said.body[1])
+            if value is not None:
+                return new_method_return(said, 'v', (value,))
+        elif interface == self.PROPERTIES and method == 'Set':
+            return new_method_return(said)  # the volume and the rate, which stay as they are
+        elif interface == 'org.freedesktop.DBus.Introspectable':
+            return new_method_return(said, 's', (self._introspection(),))
+        elif method in self.METHODS:
+            self.press(self.METHODS[method])
+            return new_method_return(said)
+        elif method in self.IGNORED or method == 'Ping':
+            return new_method_return(said)
+        return new_error(said, 'org.freedesktop.DBus.Error.UnknownMethod', 's', (f'readalong has no {method}',))
+
+    def _properties(self) -> dict[str, dict[str, tuple[str, Any]]]:
+        shown = {
+            'mpris:trackid': ('o', '/readalong/reply'),
+            'xesam:title': ('s', SHOWN_AS['title']),
+            'xesam:artist': ('as', [SHOWN_AS['artist']]),
+        }
+        return {
+            'org.mpris.MediaPlayer2': {
+                'Identity': ('s', SHOWN_AS['artist']),
+                'CanQuit': ('b', False),
+                'CanRaise': ('b', False),
+                'HasTrackList': ('b', False),
+                'SupportedUriSchemes': ('as', []),
+                'SupportedMimeTypes': ('as', []),
+            },
+            self.PLAYER: {
+                'PlaybackStatus': ('s', self.STATUS[self.state]),
+                'Metadata': ('a{sv}', shown),
+                'CanControl': ('b', True),
+                'CanPlay': ('b', True),
+                'CanPause': ('b', True),
+                'CanGoNext': ('b', True),
+                'CanGoPrevious': ('b', True),
+                'CanSeek': ('b', False),
+                'Position': ('x', 0),
+                'Volume': ('d', 1.0),
+                'Rate': ('d', 1.0),
+                'MinimumRate': ('d', 1.0),
+                'MaximumRate': ('d', 1.0),
+            },
+        }
+
+    def _introspection(self) -> str:
+        parts = []
+        for interface, properties in self._properties().items():
+            methods = ''.join(f'<method name="{name}"/>' for name in self.METHODS) if interface == self.PLAYER else ''
+            held = ''.join(f'<property name="{name}" type="{kind}" access="read"/>' for name, (kind, _) in properties.items())
+            parts.append(f'<interface name="{interface}">{methods}{held}</interface>')
+        return f'<node>{"".join(parts)}</node>'
+
+
+class WindowsKeys(SystemKeys):
+    """
+    Windows's, as hot keys: they reach the one thread that has them, and no other app, while there
+    is a reading. Being the system's media player instead would take packages of its own; what is
+    missed is a Bluetooth headset's buttons, which are no keys to Windows.
+    """
+
+    # VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP and VK_MEDIA_PLAY_PAUSE.
+    KEYS = {0xB0: 'next', 0xB1: 'previous', 0xB2: 'pause', 0xB3: 'toggle'}
+    NO_REPEAT = 0x4000  # MOD_NOREPEAT: a key held down is one press
+    WM_HOTKEY = 0x0312
+    ANY_INPUT = 0x04FF  # QS_ALLINPUT
+    TURN_MS = 200
+
+    def __init__(self, press: Callable[[str], None]) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.press = press
+        self.state = 'none'
+        self.thread: threading.Thread | None = None
+        # Whether the thread has the keys, or will look again before it ends.
+        self.is_on = False
+        self.lock = threading.Lock()
+        self.error: Exception | None = None
+        self.user32 = user32 = ctypes.WinDLL('user32', use_last_error=True)  # type: ignore[attr-defined]
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, *[wintypes.UINT] * 3]
+        user32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, *[wintypes.DWORD] * 2]
+        user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+
+    def show(self, state: str) -> None:
+        if self.error is not None:
+            raise self.error
+        with self.lock:
+            self.state = state
+            if state != 'none' and not self.is_on:
+                self.is_on = True
+                self.thread = threading.Thread(target=self._have_the_keys, daemon=True)
+                self.thread.start()
+            elif state == 'none' and self.is_on and self.thread is not None:
+                # Wakes the thread, so music has the keys at once. One too new to be sent a message has yet to look.
+                self.user32.PostThreadMessageW(self.thread.native_id or 0, 0, 0, 0)
+
+    def _goes_on(self) -> bool:
+        """Whether there is a reading: one that starts as the keys are given back has them again."""
+        with self.lock:
+            self.is_on = self.state != 'none'
+            return self.is_on
+
+    def _have_the_keys(self) -> None:
+        """Has the keys until there is no reading; one that another app has as a hot key stays that app's."""
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = self.user32
+        try:
+            while self._goes_on():
+                had = [key for key in self.KEYS if user32.RegisterHotKey(None, key, self.NO_REPEAT, key)]
+                if not had:
+                    raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+                try:
+                    said = wintypes.MSG()
+                    while self.state != 'none':
+                        user32.MsgWaitForMultipleObjects(0, None, False, self.TURN_MS, self.ANY_INPUT)
+                        while user32.PeekMessageW(ctypes.byref(said), None, 0, 0, 1):  # 1: PM_REMOVE
+                            if said.message == self.WM_HOTKEY and said.wParam in self.KEYS:
+                                self.press(self.KEYS[said.wParam])
+                finally:
+                    for key in had:
+                        user32.UnregisterHotKey(None, key)
+        except Exception as err:
+            self.error = err
+
+
+class Number(int):
+    """A whole number sent to Objective-C, told from an object's address."""
 
 
 def fourcc(code: str) -> int:
@@ -1450,19 +2090,28 @@ class Service:
                 raise Refused(404, 'no such clip', 'unknown-clip')
             path, seconds = clip.path, clip.ms / 1000
         play = self.voice.play(path, seconds, owner, wanted, body.get('overlay') is True)
-        if 'sound' not in body and play.state != 'failed':
+        if 'sound' not in body and play.state not in ('failed', 'stepped'):
             self.heard = (str(body.get('session') or ''), time.monotonic() + seconds)
-        return {'play': play.id, 'state': play.state, 'error': play.error, 'code': play.code}
+        return self.told_of(play)
+
+    def told_of(self, play: Play) -> dict[str, Any]:
+        """How a play stands, with the moves of the media keys that ended it."""
+        told = {'play': play.id, 'state': play.state, 'error': play.error, 'code': play.code}
+        return {**told, 'steps': self.voice.steps_of(play.owner)} if told['state'] == 'stepped' else told
 
     def wait(self, body: dict[str, Any]) -> dict[str, Any]:
-        try:
-            seconds = float(body.get('seconds', MAX_WAIT_S))
-        except (TypeError, ValueError):
-            seconds = MAX_WAIT_S
-        play = self.voice.wait(str(body.get('play') or ''), seconds)
+        play = self.voice.wait(str(body.get('play') or ''), seconds_of(body))
         if play is None:
             raise Refused(404, 'no such play', 'unknown-play')
-        return {'state': play.state, 'error': play.error, 'code': play.code}
+        return self.told_of(play)
+
+
+def seconds_of(body: dict[str, Any]) -> float:
+    """How long a request asks to wait."""
+    try:
+        return float(body.get('seconds', MAX_WAIT_S))
+    except (TypeError, ValueError):
+        return MAX_WAIT_S
 
 
 def language_of(body: dict[str, Any]) -> str:
@@ -1508,8 +2157,9 @@ def handler_for(service: Service, stop: Callable[[], None]) -> type[BaseHTTPRequ
                 self.fail(404, 'not found')
 
         def do_POST(self) -> None:
-            # A session saying it is open asks for nothing: it does not keep an idle voice up.
-            is_reading = self.path.rstrip('/') != '/v1/session'
+            # A session saying it is open, or that its reading is paused, asks for nothing: it does
+            # not keep an idle voice up.
+            is_reading = self.path.rstrip('/') not in ('/v1/session', '/v1/paused')
             if is_reading:
                 service.working(1)
             try:
@@ -1566,11 +2216,25 @@ def handler_for(service: Service, stop: Callable[[], None]) -> type[BaseHTTPRequ
                 elif route == '/v1/claim':
                     if owner == '':
                         raise Refused(400, 'owner is missing')
-                    granted, reason = service.voice.claim(owner, body.get('yields') is True, body.get('ignores_mic') is True)
+                    granted, reason = service.voice.claim(
+                        owner,
+                        body.get('yields') is True,
+                        body.get('ignores_mic') is True,
+                        body.get('takes_keys') is True,
+                        body.get('keeps_keys') is True,
+                    )
                     self.answer(200, {'granted': granted, **({'reason': reason} if reason else {})})
                 elif route == '/v1/mic':
                     service.voice.heed_mic(owner, body.get('ignores_mic') is True)
                     self.answer(200, {})
+                elif route == '/v1/keys':
+                    service.voice.heed_keys(owner, body.get('takes_keys') is True, body.get('resumes') is True)
+                    self.answer(200, {})
+                elif route == '/v1/paused':
+                    if owner == '':
+                        raise Refused(400, 'owner is missing')
+                    state, steps = service.voice.wait_for_keys(owner, seconds_of(body))
+                    self.answer(200, {'state': state, 'steps': steps})
                 elif route == '/v1/release':
                     service.voice.release(owner)
                     self.answer(200, {})
@@ -1582,7 +2246,8 @@ def handler_for(service: Service, stop: Callable[[], None]) -> type[BaseHTTPRequ
                 self.fail(500, f'{type(err).__name__}: {err}')
             finally:
                 service.voice.asks(owner, -1)
-                service.last_request = time.monotonic()
+                if route != '/v1/paused':
+                    service.last_request = time.monotonic()
 
         def speech(self, body: dict[str, Any]) -> None:
             text, voice, speed = spoken(body, service.default_voice)
@@ -1789,9 +2454,14 @@ def run(args: argparse.Namespace) -> int:
         service.load(data / args.model, data / args.voices)
         threading.Thread(target=stop_when_idle, daemon=True).start()
         threading.Thread(target=service.voice.watch_mic, args=(stopped,), daemon=True).start()
-        listen_for_dictation(service.voice.heed_dictation, stopped)
+        keys = MediaKeys(service.voice.press)
+
+        def look() -> None:
+            keys.look(service.voice.keys_state())
+
+        listen_for_dictation(service.voice.heed_dictation, stopped, look)
         while not stopped.wait(0.5):
-            pass
+            look()
     except KeyboardInterrupt:
         pass
     finally:
