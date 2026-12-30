@@ -36,8 +36,10 @@ in DIR/token, readable by the user alone):
     POST /v1/mic            {owner, ignores_mic}: whether `owner`, if it is the reading heard,
                             ignores the microphone from now on; it never takes the voice
     POST /v1/keys           {owner, takes_keys, resumes?}: the same for the keyboard's media keys;
-                            with `resumes`, `owner` was paused and goes on by itself
-    POST /v1/paused         {owner, seconds} -> {state, steps?}: `owner` is paused, and waits for
+                            with `resumes`, `owner` starts, or was paused and goes on by itself, and
+                            makes its sentence: the keys are its own from now, before its claim
+    POST /v1/paused         {owner, seconds} -> {state, steps?}: `owner` is paused, or makes the
+                            sentence it starts with, and waits for
                             the media keys: resume or stepped once one is pressed, over when the
                             reading went on or ended without them, else paused, to be asked again
     POST /v1/release        {owner}: `owner` is no longer heard (paused, or over)
@@ -561,12 +563,14 @@ class Voice:
     def heed_keys(self, owner: str, takes_keys: bool, resumes: bool = False) -> None:
         """
         Whether the keys work `owner` from now on; it never takes the voice. One that `resumes`
-        does so without them, and claims the voice once it has a sentence to play: a press before
-        that is kept for it.
+        does so without them, or has just been started, and claims the voice once it has a
+        sentence to play: a press before that is kept for it.
         """
         with self.lock:
             if self.owner == owner and not resumes:
                 self.takes_keys = takes_keys
+            if resumes and takes_keys and owner not in (self.owner, *self.hushed):
+                self.paused.setdefault(owner, Paused())
             paused = self.paused.get(owner)
             if paused is None:
                 return
@@ -626,19 +630,24 @@ class Voice:
             return steps
 
     def wait_for_keys(self, owner: str, seconds: float) -> tuple[str, list[int]]:
-        """Waits as long as `seconds` for a key to resume or move `owner`, which is paused: how it stands then, and the moves."""
+        """
+        Waits as long as `seconds` for a key to resume or move `owner`, which is paused, or to move
+        it while it resumes: how it stands then, and the moves.
+        """
         with self.lock:
             if self.owner == owner:
                 return 'over', []
             paused = self.paused.setdefault(owner, Paused())
             paused.asking += 1
             paused.turn += 1
-            turn = paused.turn
+            turn, is_resuming = paused.turn, paused.is_told
+            if is_resuming and not paused.steps:
+                paused.told.clear()
         paused.told.wait(max(0.0, min(seconds, MAX_WAIT_S, paused.left())))
         with self.lock:
             paused.asking -= 1
             paused.seen = time.monotonic()
-            if paused.state == 'over' or paused.is_told or (paused.state == 'paused' and paused.left() <= 0):
+            if paused.state == 'over' or paused.is_told != is_resuming or (paused.state == 'paused' and paused.left() <= 0):
                 return 'over', []
             if paused.turn != turn:
                 return 'paused', []
@@ -648,7 +657,7 @@ class Voice:
                 if paused.state == 'paused':
                     paused.told.clear()
                 return 'stepped', steps
-            if paused.state == 'resuming':
+            if paused.state == 'resuming' and not is_resuming:
                 paused.is_told = True
                 return 'resume', []
             return 'paused', []
@@ -2449,11 +2458,22 @@ def run(args: argparse.Namespace) -> int:
     # Answering from the start, so one that asks while the model loads is told so, not refused.
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log(f'readalong {VERSION} listening on http://127.0.0.1:{args.port}')
+    failed: list[BaseException] = []
+
+    def load_model() -> None:
+        try:
+            service.load(data / args.model, data / args.voices)
+        except BaseException as err:
+            failed.append(err)
+            return stopped.set()
+        threading.Thread(target=stop_when_idle, daemon=True).start()
+
     try:
         threading.Thread(target=stop_when_uninstalled, daemon=True).start()
-        service.load(data / args.model, data / args.voices)
-        threading.Thread(target=stop_when_idle, daemon=True).start()
         threading.Thread(target=service.voice.watch_mic, args=(stopped,), daemon=True).start()
+        # Beside the main thread, which takes the media keys: a reading may wait for the model already.
+        loading = threading.Thread(target=load_model, daemon=True)
+        loading.start()
         keys = MediaKeys(service.voice.press)
 
         def look() -> None:
@@ -2462,6 +2482,9 @@ def run(args: argparse.Namespace) -> int:
         listen_for_dictation(service.voice.heed_dictation, stopped, look)
         while not stopped.wait(0.5):
             look()
+        loading.join()
+        if failed:
+            raise failed[0]
     except KeyboardInterrupt:
         pass
     finally:

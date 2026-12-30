@@ -224,6 +224,11 @@ export async function ensureUp($: $, s: Settings, onStarting?: () => Promise<voi
   }
 }
 
+/** Whether the voice is being started, or brought up to date: what it is asked meanwhile may go unanswered. */
+export function isComingUp(): boolean {
+  return bringing !== null
+}
+
 /** Starts what does not answer: the service, then a speech server of the user's own. */
 async function bringUp($: $, s: Settings, p: Place, now: Health | null, onStarting: () => Promise<void>): Promise<Problem | null> {
   const own = isOwnServer(s, p)

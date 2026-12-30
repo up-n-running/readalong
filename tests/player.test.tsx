@@ -250,8 +250,11 @@ function fakeMachine(
         return true
       }
       if (going !== null) {
-        if (key !== undefined) steps.push(by)
-        else going.pauses = !going.pauses
+        if (key === undefined) going.pauses = !going.pauses
+        else {
+          steps.push(by)
+          tell(going.owner, 'stepped')
+        }
         return true
       }
       const last = [...waiting.keys()].at(-1)
@@ -343,12 +346,14 @@ function fakeMachine(
     }
     if (route === '/v1/keys') {
       if (heardOwner === owner) areKeysTaken = body.takes_keys === true
-      if (body.resumes === true && waiting.has(owner)) going = { owner, pauses: false }
-      if (body.takes_keys !== true || body.resumes === true) tell(owner, 'over')
+      if (body.takes_keys !== true || (body.resumes === true && going?.owner !== owner)) tell(owner, 'over')
+      if (body.takes_keys !== true && going?.owner === owner) going = null
+      if (body.takes_keys === true && body.resumes === true && heardOwner !== owner && going?.owner !== owner) going = { owner, pauses: false }
       return json({})
     }
     if (route === '/v1/paused') {
       if (heardOwner === owner) return json({ state: 'over', steps: [] })
+      if (going?.owner === owner && steps.length > 0) return json({ state: 'stepped', ...moved() })
       const told = new Promise<string>(resolve => waiting.set(owner, resolve))
       const said = await Promise.race([told, clock.sleep(Number(body.seconds) * 1000).then(() => 'paused')])
       return json({ state: said, ...(said === 'stepped' ? moved() : {}) })
@@ -888,6 +893,125 @@ test('the previous and next keys move the reading by a sentence as the buttons d
   expect(await isIdle(ui)).toBe(true)
   expect(host.pressKey('next')).toBe(false)
   expect(host.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('the media keys work a reading from the press that starts it, before its first sentence is made', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { synthMs: 3000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(100)
+  expect(await toggleShows(ui)).toBe('Loading')
+  // The place moves at once, as with the buttons, not only once a sentence is made.
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S3)).toBe(YELLOW)
+  // The sentence under way is finished; the one skipped is never made.
+  await clock.advance(6100)
+  expect(host.said).toEqual(['First sentence here. @1', `${S3_SAID} @1`])
+  expect(host.played).toEqual([heard(S3_SAID)])
+  expect(await toggleShows(ui)).toBe('Pause')
+  await press(ui, 'stop')
+  expect(host.pressKey('next')).toBe(false)
+
+  // The play/pause key pauses it before it is heard.
+  await press(ui, 'read')
+  await clock.advance(100)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(6000)
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.played).toHaveLength(1)
+  await press(ui, 'stop')
+  expect(host.pressKey()).toBe(false)
+  expect(host.toasts).toEqual([])
+  await ui.unmount()
+})
+
+test('stopped before its first sentence is made, a reading leaves the media keys to other apps', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { synthMs: 3000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await press(ui, 'stop')
+  await clock.settle()
+  expect(host.pressKey('next')).toBe(false)
+  // Even while the service is still being told that it starts.
+  const letGo = host.holdBack('/v1/keys')
+  await press(ui, 'read')
+  await press(ui, 'stop')
+  letGo()
+  await clock.settle()
+  expect(host.pressKey('next')).toBe(false)
+  await clock.advance(5000)
+  expect(host.played).toEqual([])
+  await ui.unmount()
+})
+
+test('paused while the service is still being told that it starts, a reading has the media keys', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { synthMs: 3000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  const letGo = host.holdBack('/v1/keys')
+  await press(ui, 'read')
+  await press(ui, 'read')
+  expect(await toggleShows(ui)).toBe('Resume')
+  letGo()
+  await clock.settle()
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(6100)
+  expect(host.played).toEqual([heard(S2)])
+  await press(ui, 'stop')
+  expect(host.pressKey()).toBe(false)
+  await ui.unmount()
+})
+
+test('the media keys work a reading while the voice still starts for it, once it answers', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { isUp: false, startMs: 4000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(1000)
+  expect(host.pressKey('next')).toBe(false)
+  // It answers while it still loads its model.
+  host.state.isUp = true
+  await clock.advance(500)
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  await clock.advance(3000)
+  expect(host.played).toEqual([heard(S2)])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('a reading paused while the voice still starts for it has the media keys once it answers', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock, { isUp: false, startMs: 3000 })
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(1000)
+  await press(ui, 'read')
+  await clock.advance(1000)
+  expect(host.pressKey()).toBe(false)
+  await clock.advance(3000)
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(100)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toEqual([heard(S1)])
+  await press(ui, 'stop')
   await ui.unmount()
 })
 
