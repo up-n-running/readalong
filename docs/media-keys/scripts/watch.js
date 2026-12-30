@@ -1,0 +1,3 @@
+ObjC.import("Foundation"); $.NSBundle.bundleWithPath("/System/Library/PrivateFrameworks/MediaRemote.framework/").load;
+const R=$.NSClassFromString("MRNowPlayingRequest"); const say=s=>$.NSFileHandle.fileHandleWithStandardOutput.writeData($(s+"\n").dataUsingEncoding(4)); let last="",n=0; const end=Date.now()+Number($.NSProcessInfo.processInfo.environment.objectForKey("SECS").js)*1000;
+while(Date.now()<end){ let s; try{const c=R.localNowPlayingPlayerPath.client; s=c.processIdentifier+" "+(R.localIsPlaying?"playing":"paused")}catch(e){s="nobody"} n++; if(s!==last){say(Date.now()+" "+s); last=s} $.NSThread.sleepForTimeInterval(0.004)} say("looked "+n+" times")
