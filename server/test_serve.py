@@ -1082,6 +1082,43 @@ class MediaKeysTest(unittest.TestCase):
                 self.assertEqual(voice.play(Path('x.wav'), 1, 'reader', 'auto', False).state, 'stepped')
                 self.assertEqual(voice.steps_of('reader'), [-1])
 
+    def test_the_keys_work_a_reading_that_starts_before_it_claims_the_voice(self) -> None:
+        voice = self.voice
+        voice.heed_keys('reader', True, resumes=True)
+        self.assertEqual((voice.keys_state(), voice.owner), ('playing', None))
+        # Told each move as it is pressed, once; nothing to tell, the question waits.
+        asked = time.monotonic()
+        self.assertEqual(voice.wait_for_keys('reader', 0.2), ('paused', []))
+        self.assertGreaterEqual(time.monotonic() - asked, 0.15)
+        said: list[Any] = []
+        waiting = threading.Thread(target=lambda: said.append(voice.wait_for_keys('reader', 10)), daemon=True)
+        waiting.start()
+        while voice.paused['reader'].asking == 0:
+            time.sleep(0.01)
+        voice.press('next')
+        waiting.join(5)
+        self.assertEqual(said, [('stepped', [1])])
+        self.assertEqual(voice.wait_for_keys('reader', 0.05), ('paused', []))
+        # Told again that it starts, it keeps what was pressed meanwhile, which it hears as it plays.
+        voice.press('next')
+        voice.heed_keys('reader', True, resumes=True)
+        voice.claim('reader', False, takes_keys=True)
+        self.assertEqual((voice.play(Path('x.wav'), 1, 'reader', 'auto', False).state, voice.steps_of('reader')), ('stepped', [1]))
+        # Heard already, there is nothing to start; nor for one that leaves the keys alone.
+        voice.heed_keys('reader', True, resumes=True)
+        voice.heed_keys('other', False, resumes=True)
+        self.assertEqual(list(voice.paused), [])
+
+    def test_a_reading_that_starts_and_ends_unheard_gives_the_keys_back(self) -> None:
+        voice = self.voice
+        voice.heed_keys('reader', True, resumes=True)
+        voice.release('reader')
+        self.assertEqual(voice.keys_state(), 'none')
+        with unittest.mock.patch.object(self.serve, 'RESUME_S', 0.05):
+            voice.heed_keys('gone', True, resumes=True)  # its session was killed
+            time.sleep(0.1)
+            self.assertEqual(voice.keys_state(), 'none')
+
     def test_of_two_readings_the_keys_work_the_one_its_button_resumes(self) -> None:
         voice = self.voice
         for owner in ('first', 'second'):

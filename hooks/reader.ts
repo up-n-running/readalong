@@ -39,7 +39,7 @@ import type { Spoken } from './language'
 import { pick, settingNow, settingsNow } from './picks'
 import { noteProblem } from './problems'
 import { clearProblem, showProblem } from './report'
-import { call, ensureUp, isOwnServer, isStoppedByHand, place, playOut, problemOf, stepsIn } from './service'
+import { call, ensureUp, isComingUp, isOwnServer, isStoppedByHand, place, playOut, problemOf, stepsIn } from './service'
 import type { Answer, Problem } from './service'
 import { speedsWith, voiceFor } from './state'
 import type { Chime, Settings } from './state'
@@ -61,6 +61,8 @@ const WAIT_S = 15
 const CLICKS_MS = 300
 /** How long after a microphone stopped a reading it is looked at again, once. */
 const MIC_AGAIN_MS = 1000
+/** How often a voice that starts is told that a reading waits for it, until it answers, in milliseconds. */
+const TELL_EVERY_MS = 250
 
 /** A sentence's audio, kept by the service, with when each of its spoken words starts, in ms: as the server times them, or, from one that does not, `guessed`. */
 type Clip = { clip: string; words: number[]; isTimed: boolean } | { problem: Problem } | { isCancelled: true }
@@ -250,6 +252,7 @@ export async function start(
     if (decided !== true) return decided === false ? undefined : decided
   }
   await publish($, r)
+  beside($, takeKeys($, r))
   void loop($, r)
 }
 
@@ -417,6 +420,7 @@ async function goOn($: $, r: Run) {
   if (r.isAwaitingKeys) await call($, '/v1/keys', { owner: r.owner, takes_keys: true, resumes: true })
   // The service may have stopped on its idle timer during a long pause: asked again, it starts.
   r.server = undefined
+  beside($, takeKeys($, r))
   void loop($, r)
 }
 
@@ -424,7 +428,7 @@ async function goOn($: $, r: Run) {
  * While the reading is paused, asks the service whether a media key was pressed: play has it go
  * on, previous and next move it, as the buttons do. The service holds each question until then, or
  * for a while. It ends with the pause, or with the service: one that stopped on its idle timer has
- * given the keys back.
+ * given the keys back. One that still starts is asked until it answers.
  */
 function waitForKeys($: $, r: Run) {
   beside($, awaitKeys($, r))
@@ -435,6 +439,11 @@ function beside($: $, work: Promise<void>) {
   void work.catch((err: unknown) => $.ui.log(`media keys: ${String(err)}`, { to: 'debug' }))
 }
 
+/** The time between two tries to tell a voice that starts. */
+function soon($: $): Promise<void> {
+  return new Promise(resolve => void $.clock.after(TELL_EVERY_MS, () => resolve()))
+}
+
 async function awaitKeys($: $, r: Run) {
   r.pauses += 1
   const { pauses, owner } = r
@@ -442,9 +451,41 @@ async function awaitKeys($: $, r: Run) {
   if (!(await takesKeys($, r))) return
   while (isStill()) {
     r.isAwaitingKeys = true
+    const isStarting = isComingUp()
+    const told = await call($, '/v1/paused', { owner, seconds: WAIT_S })
+    if (!isStill() || (!told.ok && !isStarting)) return
+    if (!told.ok) {
+      await soon($)
+      continue
+    }
+    if (told.data.state === 'resume') return toggle($)
+    if (told.data.state === 'stepped') await move($, stepsIn(told.data))
+    else if (told.data.state !== 'paused') return
+  }
+}
+
+/**
+ * Has the media keys work a reading from the press that starts or resumes it, not only from its
+ * claim, made once it has a sentence to play: until then a press would go to the music. Previous
+ * and next move it at once, as the buttons do; play/pause is told to it with the claim. A voice
+ * that is still starting is told as soon as it answers.
+ */
+async function takeKeys($: $, r: Run) {
+  const { pauses, owner } = r
+  const isStill = () => !r.isClosed && !r.isClaimed && !isPaused(r) && r.pauses === pauses && r.owner === owner
+  if (!isStill() || !(await takesKeys($, r))) return
+  for (;;) {
+    r.isAwaitingKeys = true
+    const told = await call($, '/v1/keys', { owner, takes_keys: true, resumes: true })
+    // Ended or paused while the service was being told, which may have heard of that first.
+    if (r.isClosed || isPaused(r)) return void (await giveBack($, r))
+    if (told.ok) break
+    await soon($)
+    if (!isStill()) return
+  }
+  while (isStill()) {
     const told = await call($, '/v1/paused', { owner, seconds: WAIT_S })
     if (!isStill() || !told.ok) return
-    if (told.data.state === 'resume') return toggle($)
     if (told.data.state === 'stepped') await move($, stepsIn(told.data))
     else if (told.data.state !== 'paused') return
   }
