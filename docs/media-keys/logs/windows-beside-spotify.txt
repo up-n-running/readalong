@@ -1,0 +1,130 @@
+The output behind section 4.7 of the-keys.md: Windows 11, Spotify 1.3.5.3058 playing a podcast, 29 December 2026.
+The names of the episodes are replaced. Times on the left count from the start of each run, or are UK time.
+
+`py -3 windows_spotify.py A` (exit code 0). "previous does: nothing" is wrong: the script looked too soon. The trace below shows what previous does.
+   1.4s  start: Playing "(episode 1)" 1327.6s
+   1.5s  began at: "(episode 1)" 1327.68s of 2286.6s
+   2.0s  A ok   toggle   | Playing "(episode 1)" 1327.7s -> Paused "(episode 1)" 1327.8s | jump +0.1s | heard [] | 0.26s
+   2.5s  A ok   toggle   | Paused "(episode 1)" 1327.8s -> Playing "(episode 1)" 1328.0s | jump +0.2s | heard [] | 0.13s
+   3.3s  A next does: another episode | Playing "(episode 1)" 1328.3s -> Playing "(episode 2)" 1386.5s | full title now "(episode 2)" | heard []
+   4.1s  A previous does: nothing | Playing "(episode 2)" 1386.6s -> Playing "(episode 2)" 1386.7s | full title now "(episode 2)" | heard []
+   4.4s  end: Paused "(episode 2)" 1386.5s
+A: 2 of 2 presses as expected
+
+`py -3 windows_spotify_trace.py watch:4 ask:pause watch:12 ask:play watch:4 tap:previous watch:7 tap:next watch:7 tap:previous watch:7` (exit code 0)
+14:13:47.4     first: Playing "(episode 2)" 1410.1/2526s
+14:13:51.5     after 4s: Playing "(episode 2)" 1414.2s
+14:13:51.5  ASK pause -> True
+14:13:51.6     STATUS: Paused "(episode 2)" 1414.2/2526s
+14:14:03.5     after 12s: Paused "(episode 2)" 1414.2s
+14:14:03.5  ASK play -> True
+14:14:03.7     STATUS: Playing "(episode 2)" 1414.4/2526s
+14:14:07.6     after 4s: Playing "(episode 2)" 1418.2s
+14:14:07.6  TAP previous
+14:14:07.7     JUMP -1418.3s: Playing "(episode 2)" 0.1/2526s
+14:14:07.8     JUMP +1418.0s: Playing "(episode 2)" 1418.2/2526s
+14:14:14.6     after 7s: Playing "(episode 2)" 1425.2s
+14:14:14.6  TAP next
+14:14:14.7     JUMP -1425.3s: Playing "(episode 2)" 0.0/1873s
+14:14:14.8     TITLE: Playing "(episode 3)" 0.0/1873s
+14:14:21.7     after 7s: Playing "(episode 3)" 5.2s
+14:14:21.7  TAP previous
+14:14:21.8     JUMP -5.3s: Playing "(episode 3)" 0.1/1873s
+14:14:28.7     after 7s: Playing "(episode 3)" 6.9s
+
+Getting back to episode 1: four more `windows_spotify_trace.py` runs (all exit code 0)
+
+`tap:previous watch:1 tap:previous watch:3`
+14:14:43.7     first: Playing "(episode 3)" 21.9/1873s
+14:14:43.8  TAP previous
+14:14:43.8     JUMP -22.0s: Playing "(episode 3)" 0.1/1873s
+14:14:43.9     JUMP +21.7s: Playing "(episode 3)" 21.9/1873s
+14:14:44.8     after 1s: Playing "(episode 3)" 22.8s
+14:14:44.8  TAP previous
+14:14:44.9     JUMP -22.8s: Playing "(episode 3)" 0.1/1873s
+14:14:47.8     after 3s: Playing "(episode 3)" 2.9s
+`"ask:seek 0" watch:0.7 tap:previous watch:3`
+14:14:53.2     first: Playing "(episode 3)" 8.2/1873s
+14:14:53.2  ASK seek 0 -> True
+14:14:53.3     JUMP -8.4s: Playing "(episode 3)" 0.1/1873s
+14:14:54.0     after 0.7s: Playing "(episode 3)" 0.6s
+14:14:54.0  TAP previous
+14:14:54.1     TITLE: Playing "(episode 2)" 0.1/2526s
+14:14:54.2     JUMP +6.8s: Playing "(episode 2)" 7.0/2526s
+14:14:57.0     after 3s: Playing "(episode 2)" 9.1s
+The same arguments again
+14:15:10.5     first: Playing "(episode 2)" 22.6/2526s
+14:15:10.5  ASK seek 0 -> True
+14:15:10.6     JUMP -22.7s: Playing "(episode 2)" 0.1/2526s
+14:15:10.8     JUMP +22.1s: Playing "(episode 2)" 22.3/2526s
+14:15:11.3     after 0.7s: Playing "(episode 2)" 22.8s
+14:15:11.3  TAP previous
+14:15:11.4     JUMP -22.9s: Playing "(episode 2)" 0.1/2526s
+14:15:14.3     after 3s: Playing "(episode 2)" 2.9s
+`tap:previous watch:1 "ask:seek 0" watch:0.7 tap:previous watch:3`
+14:15:23.4     first: Playing "(episode 2)" 11.9/2526s
+14:15:23.4  TAP previous
+14:15:23.5     JUMP -12.0s: Playing "(episode 2)" 0.1/2526s
+14:15:24.4     after 1s: Playing "(episode 2)" 0.9s
+14:15:24.5  ASK seek 0 -> True
+14:15:25.2     after 0.7s: Playing "(episode 2)" 0.5s
+14:15:25.2  TAP previous
+14:15:25.4     TITLE: Playing "(episode 1)" 0.1/2287s
+14:15:25.5     JUMP +1328.1s: Playing "(episode 1)" 1328.3/2287s
+14:15:28.3     after 3s: Playing "(episode 1)" 1329.8s
+
+`py -3 windows_spotify.py BE`, started 14:15:35 (exit code 0)
+   1.3s  start: Playing "(episode 1)" 1338.2s
+   3.4s  B ok   toggle   | Playing "(episode 1)" 1338.8s -> Playing "(episode 1)" 1340.3s | jump +0.0s | heard ['toggle'] | 1.51s
+   4.9s  B ok   previous | Playing "(episode 1)" 1340.4s -> Playing "(episode 1)" 1341.9s | jump +0.0s | heard ['previous'] | 1.51s
+   6.4s  B ok   next     | Playing "(episode 1)" 1341.9s -> Playing "(episode 1)" 1343.4s | jump +0.0s | heard ['next'] | 1.51s
+   8.4s  C ok   toggle   | Playing "(episode 1)" 1343.9s -> Playing "(episode 1)" 1345.4s | jump -0.0s | heard ['toggle'] | 1.51s
+   9.9s  C ok   previous | Playing "(episode 1)" 1345.4s -> Playing "(episode 1)" 1346.9s | jump +0.0s | heard ['previous'] | 1.51s
+  11.4s  C ok   next     | Playing "(episode 1)" 1346.9s -> Playing "(episode 1)" 1348.4s | jump +0.0s | heard ['next'] | 1.51s
+  12.9s  D ok   toggle   | Playing "(episode 1)" 1349.4s -> Paused "(episode 1)" 1349.1s | jump -0.3s | heard [] | 0.12s
+  13.2s  D ok   toggle   | Paused "(episode 1)" 1349.1s -> Playing "(episode 1)" 1349.2s | jump +0.1s | heard [] | 0.06s
+  13.9s  E: Spotify was started by TryPlayAsync while the keys were ours
+  15.5s  E ok   toggle   | Playing "(episode 1)" 1349.6s -> Playing "(episode 1)" 1351.1s | jump +0.0s | heard ['toggle'] | 1.51s
+  17.0s  E ok   previous | Playing "(episode 1)" 1351.1s -> Playing "(episode 1)" 1352.7s | jump +0.0s | heard ['previous'] | 1.51s
+  18.5s  E ok   next     | Playing "(episode 1)" 1352.7s -> Playing "(episode 1)" 1354.2s | jump +0.0s | heard ['next'] | 1.51s
+  19.9s  E ok   toggle   | Playing "(episode 1)" 1355.2s -> Paused "(episode 1)" 1355.1s | jump -0.1s | heard [] | 0.12s
+  20.3s  E ok   toggle   | Paused "(episode 1)" 1355.1s -> Playing "(episode 1)" 1355.3s | jump +0.2s | heard [] | 0.12s
+  20.5s  end: Paused "(episode 1)" 1355.5s
+B: 3 of 3 presses as expected
+C: 3 of 3 presses as expected
+D: 2 of 2 presses as expected
+E: 5 of 5 presses as expected
+
+`py -3 windows_spotify.py F` (exit code 0). Shortened: the first round as printed, then the end. The other nine rounds have the same three lines each, all "ok", with "heard ['toggle']" on the first and "heard []" on the other two, 0.81 s for ours, 0.12-0.13 s for Spotify's, and jumps from -0.1 to +0.2 s.
+   1.0s  start: Paused "(episode 1)" 1355.5s
+   2.5s  F ok   toggle   | Playing "(episode 1)" 1356.2s -> Playing "(episode 1)" 1357.0s | jump +0.0s | heard ['toggle'] | 0.81s
+   3.9s  F ok   toggle   | Playing "(episode 1)" 1358.0s -> Paused "(episode 1)" 1358.0s | jump -0.0s | heard [] | 0.12s
+   4.4s  F ok   toggle   | Paused "(episode 1)" 1358.0s -> Playing "(episode 1)" 1358.2s | jump +0.2s | heard [] | 0.12s
+   ...
+  32.8s  end: Paused "(episode 1)" 1382.9s
+F: 30 of 30 presses as expected
+
+`py -3 windows_spotify.py G` (exit code 0)
+   1.0s  start: Paused "(episode 1)" 1382.9s
+   1.6s  G keys let go 76 ms after none
+   2.3s  G keys let go 48 ms after none
+   2.9s  G keys let go 63 ms after none
+   3.5s  G keys let go 208 ms after none
+   4.1s  G keys let go 36 ms after none
+   4.7s  G keys let go 201 ms after none
+   6.9s  G press   0 ms after none -> ours | heard ['toggle']
+   7.6s  G press  50 ms after none -> Spotify | heard [] | paused after 0.12s
+   9.9s  G press 100 ms after none -> ours | heard ['toggle']
+  12.0s  G press 150 ms after none -> ours | heard ['toggle']
+  12.9s  G press 200 ms after none -> Spotify | heard [] | paused after 0.12s
+  14.0s  G press 250 ms after none -> Spotify | heard [] | paused after 0.12s
+  15.0s  G press 300 ms after none -> Spotify | heard [] | paused after 0.12s
+  17.2s  G press   0 ms after none -> ours | heard ['toggle']
+  19.3s  G press  50 ms after none -> ours | heard ['toggle']
+  20.1s  G press 100 ms after none -> Spotify | heard [] | paused after 0.12s
+  21.1s  G press 150 ms after none -> Spotify | heard [] | paused after 0.12s
+  22.1s  G press 200 ms after none -> Spotify | heard [] | paused after 0.12s
+  23.1s  G press 250 ms after none -> Spotify | heard [] | paused after 0.12s
+  24.2s  G press 300 ms after none -> Spotify | heard [] | paused after 0.12s
+  24.2s  end: Paused "(episode 1)" 1401.0s
+G: 14 of 14 presses as expected
