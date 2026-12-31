@@ -333,7 +333,7 @@ silent programs:
 **Presses without an `NSApplication`.** 8 of 8 simulated presses were heard with one, and 8 of 8 without. One was missed in the very first try,
 probably because the script that pressed had ended too soon.
 
-**A pause by key ends the sound as `taken`,** the state an older session already knows from another session taking the voice. So a session
+**A pause by key ends the sound as `taken`** (`paused` on 0.4.0: [on-0.4.0.md](on-0.4.0.md)), the state an older session already knows from another session taking the voice. So a session
 still on an older version copes with a newer service. `PROTOCOL` stays 6: only routes and fields were added.
 
 **Linux: `GrabMediaPlayerKeys`.** Cinnamon gives the keys to the player that opened first, and leaves them there. Its source showed this call.
@@ -374,5 +374,5 @@ before, with delays larger than in real use, and none after.
 8. Whether a reading stopped by a microphone should let go of the keys sooner. It keeps them for up to half an hour, like any
    paused reading, so after dictating, play/pause resumes the reading and not the music.
 9. Music that takes the keys during a reading: [music-taking-the-keys.md](music-taking-the-keys.md).
-10. Resuming a reading by key while dictating: [f8-while-dictating.md](f8-while-dictating.md).
+10. Resuming a reading by key while dictating: since built, see [f8-while-dictating.md](f8-while-dictating.md).
 11. An error Spotify showed after some of these tests: [spotify-error.md](spotify-error.md).
