@@ -1057,6 +1057,105 @@ class MediaKeysTest(unittest.TestCase):
             time.sleep(0.1)
             self.assertEqual(voice.keys_state(), 'none')
 
+    def test_the_key_resumes_nothing_while_a_microphone_records(self) -> None:
+        for by in ('a program', "macOS's dictation"):
+            with self.subTest(by=by):
+                is_live = [False]
+                self.voice = voice = self.serve.Voice(lambda: is_live[0])
+                said = self.wait('reader')
+                if by == 'a program':
+                    is_live[0] = True
+                else:
+                    voice.heed_dictation('WillStartListening')
+                voice.press('toggle')
+                self.assertEqual(self.told(said), 'mic')
+                # The keys are not the music's meanwhile, and nothing goes on by itself once it is over.
+                self.assertEqual(voice.keys_state(), 'paused')
+                self.assertEqual(voice.wait_for_keys('reader', 0.05), ('paused', []))
+                voice.press('next')
+                self.assertEqual(voice.wait_for_keys('reader', 10), ('stepped', [1]))
+                is_live[0] = False
+                voice.heed_dictation('StoppedListening')
+                self.assertEqual(voice.wait_for_keys('reader', 0.05), ('paused', []))
+                voice.press('toggle')
+                self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+
+    def test_the_key_resumes_a_reading_that_ignores_the_microphone(self) -> None:
+        self.voice = voice = self.serve.Voice(lambda: True)
+        voice.claim('reader', False, ignores_mic=True, takes_keys=True)
+        voice.press('toggle')
+        voice.press('toggle')
+        self.assertEqual(voice.wait_for_keys('reader', 10, True), ('resume', []))
+        # As picked while it is paused, too.
+        said = self.wait('other')
+        voice.heed_mic('other', True)
+        voice.press('toggle')
+        self.assertEqual(self.told(said), 'resume')
+
+    def test_a_reading_started_by_hand_while_a_microphone_records_is_paused_and_resumed_by_key(self) -> None:
+        for by in ('a program', "macOS's dictation"):
+            with self.subTest(by=by):
+                self.voice = voice = self.serve.Voice(lambda: by == 'a program')
+                if by != 'a program':
+                    voice.heed_dictation('WillStartListening')
+                voice.claim('reader', False, takes_keys=True)
+                stopped = threading.Event()
+                watching = threading.Thread(target=voice.watch_mic, args=(stopped,), daemon=True)
+                watching.start()
+                time.sleep(self.serve.MIC_EVERY_S * 3)
+                voice.press('toggle')
+                voice.press('toggle')
+                self.assertEqual(voice.wait_for_keys('reader', 10), ('resume', []))
+                stopped.set()
+                watching.join(5)
+
+    def test_a_reading_heard_over_a_call_is_resumed_by_key_however_it_was_paused(self) -> None:
+        for by in ('its button', 'another reading'):
+            with self.subTest(by=by):
+                self.voice = voice = self.serve.Voice(lambda: True)
+                stopped = threading.Event()
+                watching = threading.Thread(target=voice.watch_mic, args=(stopped,), daemon=True)
+                watching.start()
+                self.addCleanup(stopped.set)
+                voice.claim('reader', False, takes_keys=True)
+                time.sleep(self.serve.MIC_EVERY_S * 3)
+                if by == 'its button':
+                    voice.release('reader')
+                else:
+                    voice.claim('other', False, takes_keys=True)
+                said = self.wait('reader')
+                voice.release('other')
+                voice.press('toggle')
+                self.assertEqual(self.told(said), 'resume')
+                stopped.set()
+                watching.join(5)
+
+    def test_once_a_call_has_ended_the_next_recording_keeps_the_key_from_resuming(self) -> None:
+        is_live = [True]
+        self.voice = voice = self.serve.Voice(lambda: is_live[0])
+        stopped = threading.Event()
+        watching = threading.Thread(target=voice.watch_mic, args=(stopped,), daemon=True)
+        watching.start()
+        self.addCleanup(watching.join, 5)
+        self.addCleanup(stopped.set)
+        voice.claim('reader', False, takes_keys=True)
+        time.sleep(self.serve.MIC_EVERY_S * 3)
+        voice.press('toggle')
+        is_live[0] = False
+        time.sleep(self.serve.MIC_EVERY_S * 3)
+        is_live[0] = True
+        voice.press('toggle')
+        self.assertEqual(voice.wait_for_keys('reader', 10), ('mic', []))
+
+    def test_a_microphone_that_cannot_be_looked_at_keeps_no_key_from_resuming(self) -> None:
+        def broken() -> bool:
+            raise OSError('no such thing')
+
+        self.voice = self.serve.Voice(broken)
+        said = self.wait('reader')
+        self.voice.press('toggle')
+        self.assertEqual(self.told(said), 'resume')
+
     def test_three_quick_presses_pause_resume_and_pause(self) -> None:
         self.voice.claim('reader', False, takes_keys=True)
         for _ in range(3):

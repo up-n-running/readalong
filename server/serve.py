@@ -33,15 +33,16 @@ in DIR/token, readable by the user alone):
     POST /v1/claim          {owner, yields, ignores_mic?, takes_keys?, keeps_keys?} -> {granted,
                             reason?}: makes `owner` the reading that is heard; one that `keeps_keys`
                             is soon said, as an alert, and leaves the media keys with a reading paused
-    POST /v1/mic            {owner, ignores_mic}: whether `owner`, if it is the reading heard,
+    POST /v1/mic            {owner, ignores_mic}: whether `owner`, if it is heard or paused,
                             ignores the microphone from now on; it never takes the voice
     POST /v1/keys           {owner, takes_keys, resumes?}: the same for the keyboard's media keys;
                             with `resumes`, `owner` starts, or was paused and goes on by itself, and
                             makes its sentence: the keys are its own from now, before its claim
-    POST /v1/paused         {owner, seconds} -> {state, steps?}: `owner` is paused, or makes the
-                            sentence it starts with, and waits for
-                            the media keys: resume or stepped once one is pressed, over when the
-                            reading went on or ended without them, else paused, to be asked again
+    POST /v1/paused         {owner, seconds, ignores_mic?} -> {state, steps?}: `owner` is paused, or
+                            makes the sentence it starts with, and waits for the media keys: resume
+                            or stepped once one is pressed, mic when one would have resumed it but
+                            for a microphone that records, over when the reading went on or ended
+                            without them, else paused, to be asked again
     POST /v1/release        {owner}: `owner` is no longer heard (paused, or over)
     POST /v1/session        {session, open}: a Claude Code session is open (said every 30 s), or closed
     POST /v1/shutdown       stops the service
@@ -57,7 +58,8 @@ The keyboard's media keys, and a headset's, work a reading claimed with `takes_k
 play/pause pauses it and resumes it, previous and next go back and on a sentence. To the system
 the voice is then a music player: it has the keys while such a reading is heard or waits paused,
 and gives them back once there is none. A reading they pause ends its sound as `paused`,
-and one they move ends it as `stepped`.
+and one they move ends it as `stepped`. While a microphone records, they resume no reading but one
+that was heard over that same recording, or that ignores it.
 
 It says one short warm-up sentence to itself so the first real request is quick. It lives no
 longer than the Claude Code sessions that use it: each one says it is open every 30 seconds
@@ -334,6 +336,12 @@ class Paused:
         self.pauses = False
         # The sentences to move by that its session was not told of yet: 1 on, -1 back, as pressed.
         self.steps = steps or []
+        # Whether it is read whatever records, and whether it was heard over what records now, as one
+        # started by hand during a call: a key resumes it then too.
+        self.ignores_mic = False
+        self.is_over_mic = False
+        # Whether a press did not resume it, as a microphone records, which its session was not told of yet.
+        self.is_refused = False
         self.told = threading.Event()
         if self.steps:
             self.told.set()
@@ -349,12 +357,23 @@ class Paused:
         """The seconds it keeps the keys for yet."""
         return self.began + KEPT_S - time.monotonic()
 
+    def heeds_mic(self, key: str) -> bool:
+        """Whether `key` would resume it, and may only while no microphone records."""
+        return self.state == 'paused' and not self.is_told and key != 'pause' and not self.ignores_mic and not self.is_over_mic
+
+    def refuse(self) -> None:
+        """It stays paused, though a key was pressed to resume it: its session says why."""
+        self.is_refused = True
+        self.began = time.monotonic()
+        self.told.set()
+
     def press(self, key: str) -> None:
         """`toggle`, `play` or `pause`. The one that resumes it can be taken back until its session is told."""
         if self.is_told:
             self.pauses = not self.pauses if key == 'toggle' else key == 'pause'
         elif self.state == 'paused' and key != 'pause':
             self.state = 'resuming'
+            self.is_refused = False
             self.seen = time.monotonic()
             self.told.set()
         elif self.state == 'resuming' and key != 'play':
@@ -392,8 +411,12 @@ class Voice:
         self.current: Play | None = None
         self.plays: OrderedDict[str, Play] = OrderedDict()
         self.owner: str | None = None
-        # Whether the reading heard is read whatever records.
+        # Whether the reading heard is read whatever records, and whether it is heard over a
+        # recording all the same, which was under way as it began (watch_mic).
         self.ignores_mic = False
+        self.is_over_mic = False
+        # The last such reading that let the voice go, and when: it may be about to wait for the media keys.
+        self.was_over_mic = ('', 0.0)
         # Until when macOS's dictation keeps automatic answers from being read, and whether it has
         # said that it listens (heed_dictation).
         self.held_until = 0.0
@@ -442,12 +465,16 @@ class Voice:
             if resumed is not None and resumed.pauses and takes_keys:
                 # Pressed to pause again before it was heard: its next sound is refused as `paused`,
                 # and it stops none that is heard now.
-                self.paused[owner] = Paused(resumed.steps)
+                self.paused[owner] = again = Paused(resumed.steps)
+                again.ignores_mic, again.is_over_mic = ignores_mic, resumed.is_over_mic
                 return True, ''
             if self.current is not None and self.current.owner != owner:
                 self._end(self.current, 'taken')
             if self.owner != owner or not takes_keys:
                 self.steps = resumed.steps if resumed is not None and takes_keys else []
+            if self.owner != owner:
+                self._note_let_go()
+                self.is_over_mic = resumed is not None and resumed.is_over_mic
             self.owner = owner
             self.ignores_mic = ignores_mic
             self.takes_keys = takes_keys
@@ -456,10 +483,12 @@ class Voice:
             return True, ''
 
     def heed_mic(self, owner: str, ignores_mic: bool) -> None:
-        """Whether `owner` ignores the microphone from now on; nothing when it is not the reading heard."""
+        """Whether `owner` ignores the microphone from now on; nothing when it is neither heard nor paused."""
         with self.lock:
             if self.owner == owner:
                 self.ignores_mic = ignores_mic
+            if owner in self.paused:
+                self.paused[owner].ignores_mic = ignores_mic
 
     def release(self, owner: str) -> None:
         with self.lock:
@@ -467,7 +496,13 @@ class Voice:
             if self.current is not None and self.current.owner == owner:
                 self._end(self.current, 'stopped')
             if self.owner == owner:
+                self._note_let_go()
                 self.owner = None
+
+    def _note_let_go(self) -> None:
+        """Before another is heard, or none: whether the one heard was over a recording, which it is as it waits for the keys too. The lock is held."""
+        if self.owner is not None and self.is_over_mic:
+            self.was_over_mic = (self.owner, time.monotonic())
 
     def asks(self, owner: str, by: int) -> None:
         """Counts a request of `owner` in flight (by 1) or answered (by -1): it is heard meanwhile."""
@@ -498,25 +533,47 @@ class Voice:
         """
         Looks at the microphone while a reading is heard, and stops the reading when a program
         starts to record. What it found when the reading began is where it starts from, so a
-        reading started during a call goes on.
+        reading started during a call goes on, and a media key pauses and resumes it, until the
+        call ends.
         """
         was: bool | None = None
         while not stopped.wait(MIC_EVERY_S):
             with self.lock:
                 is_watched = self._is_reading() and not self.ignores_mic
+                is_over = any(paused.is_over_mic for paused in self.paused.values())
             if not is_watched:
                 was = None
-                continue
+                if not is_over:
+                    continue
             try:
                 now = self.mic()
             except Exception:  # a check that broke tells nothing
                 now = None
-            if now is None:
+            if not (now and was is False):
+                self._note_recording(now is True)
+            if now is None or not is_watched:
                 continue
             if now and was is False:
                 self.hush()
                 now = None  # what follows is another reading's, which starts afresh
             was = now
+
+    def _note_recording(self, is_live: bool) -> None:
+        """Whether the reading heard is over a recording; the ones paused no longer are once it ends."""
+        with self.lock:
+            self.is_over_mic = is_live or time.monotonic() < self.held_until
+            if not self.is_over_mic:
+                self.was_over_mic = ('', 0.0)
+                for paused in self.paused.values():
+                    paused.is_over_mic = False
+
+    def _is_recording(self) -> bool:
+        """Whether a microphone records now, or macOS's dictation. The lock is not held: looking takes a moment."""
+        try:
+            is_live = self.mic() is True
+        except Exception:  # a check that broke keeps no key from working
+            is_live = False
+        return is_live or time.monotonic() < self.held_until
 
     def hush(self) -> None:
         """A microphone started recording: the reading heard stops, and may not sound again."""
@@ -547,6 +604,9 @@ class Voice:
             if said == 'WillStartListening':
                 self.held_until = time.monotonic() + DICTATION_HOLD_S
                 self.is_dictating = False
+                self.was_over_mic = ('', 0.0)  # that was another recording
+                for paused in self.paused.values():
+                    paused.is_over_mic = False
             elif said == 'StartedListening':
                 self.is_dictating = True
             # DidExitDictationMode is also announced as dictation starts, before it listens, and up to
@@ -595,9 +655,14 @@ class Voice:
         """
         A key was pressed: `toggle`, or `play` or `pause` alone, as a headset sends; `previous` or
         `next`. It pauses or moves the reading heard, else resumes or moves the one paused last,
-        whichever session's they are.
+        whichever session's they are. It resumes none while a microphone records, as the voice would
+        end in what is dictated: that takes the player's button.
         """
         by = {'previous': -1, 'next': 1}.get(key, 0)
+        with self.lock:
+            last = None if by != 0 or (self._is_heard() and not self.keeps_keys) else self._paused_last()
+            asks_mic = last is not None and last.heeds_mic(key)
+        is_recording = asks_mic and self._is_recording()
         with self.lock:
             if self._is_heard() and not self.keeps_keys:
                 if not self.takes_keys:
@@ -618,6 +683,9 @@ class Voice:
                 return
             if by != 0:
                 paused.move(by)
+            elif is_recording and paused.heeds_mic(key):
+                paused.refuse()
+                log('play/pause was pressed while a microphone records; the reading stays paused')
             else:
                 paused.press(key)
 
@@ -629,15 +697,21 @@ class Voice:
             steps, self.steps = self.steps, []
             return steps
 
-    def wait_for_keys(self, owner: str, seconds: float) -> tuple[str, list[int]]:
+    def wait_for_keys(self, owner: str, seconds: float, ignores_mic: bool = False) -> tuple[str, list[int]]:
         """
         Waits as long as `seconds` for a key to resume or move `owner`, which is paused, or to move
-        it while it resumes: how it stands then, and the moves.
+        it while it resumes: how it stands then, and the moves. `mic` when a key would have resumed
+        it but for a microphone that records, unless it `ignores_mic`.
         """
         with self.lock:
             if self.owner == owner:
                 return 'over', []
-            paused = self.paused.setdefault(owner, Paused())
+            paused = self.paused.get(owner)
+            if paused is None:
+                self.paused[owner] = paused = Paused()
+                was, when = self.was_over_mic
+                paused.is_over_mic = was == owner and time.monotonic() - when < PAUSED_S
+            paused.ignores_mic = ignores_mic
             paused.asking += 1
             paused.turn += 1
             turn, is_resuming = paused.turn, paused.is_told
@@ -654,9 +728,13 @@ class Voice:
             # A move is told before a resume pressed after it, which the next question then hears.
             if paused.steps:
                 steps, paused.steps = paused.steps, []
-                if paused.state == 'paused':
+                if paused.state == 'paused' and not paused.is_refused:
                     paused.told.clear()
                 return 'stepped', steps
+            if paused.is_refused:
+                paused.is_refused = False
+                paused.told.clear()
+                return 'mic', []
             if paused.state == 'resuming' and not is_resuming:
                 paused.is_told = True
                 return 'resume', []
@@ -673,7 +751,8 @@ class Voice:
         """
         self.owner = None
         self.paused.pop(owner, None)  # so that it is the last
-        self.paused[owner] = Paused(self.steps)
+        self.paused[owner] = paused = Paused(self.steps)
+        paused.ignores_mic, paused.is_over_mic = self.ignores_mic, self.is_over_mic
         self.steps = []
 
     def _paused_last(self) -> Paused | None:
@@ -2242,7 +2321,7 @@ def handler_for(service: Service, stop: Callable[[], None]) -> type[BaseHTTPRequ
                 elif route == '/v1/paused':
                     if owner == '':
                         raise Refused(400, 'owner is missing')
-                    state, steps = service.voice.wait_for_keys(owner, seconds_of(body))
+                    state, steps = service.voice.wait_for_keys(owner, seconds_of(body), body.get('ignores_mic') is True)
                     self.answer(200, {'state': state, 'steps': steps})
                 elif route == '/v1/release':
                     service.voice.release(owner)
