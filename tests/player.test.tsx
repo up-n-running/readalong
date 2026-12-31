@@ -219,6 +219,8 @@ function fakeMachine(
       current?.wake()
       current = null
       heardOwner = null
+      areKeysTaken = false
+      waiting.clear()
     },
     setMic: isOn => {
       if (isOn && !isMicOn && !isMicIgnored) {
@@ -264,11 +266,14 @@ function fakeMachine(
       const last = [...waiting.keys()].at(-1)
       if (last === undefined) return false
       if (key !== undefined) steps.push(by)
+      else if (isMicOn && !isKeyIgnoringMic) return tell(last, 'mic'), true
       else going = { owner: last, pauses: false }
       tell(last, key === undefined ? 'resume' : 'stepped')
       return true
     },
   }
+  /** Whether the reading paused last waits for the microphone, as it was told with its question. */
+  let isKeyIgnoringMic = false
   const json = (data: unknown, status = 200) => ({
     value: { status, ok: status >= 200 && status < 300, headers: { 'content-type': 'application/json' }, text: JSON.stringify(data) },
   })
@@ -360,6 +365,7 @@ function fakeMachine(
     }
     if (route === '/v1/paused') {
       if (heardOwner === owner) return json({ state: 'over', steps: [] })
+      isKeyIgnoringMic = body.ignores_mic === true
       if (going?.owner === owner && steps.length > 0) return json({ state: 'stepped', ...moved() })
       const told = new Promise<string>(resolve => waiting.set(owner, resolve))
       const said = await Promise.race([told, clock.sleep(Number(body.seconds) * 1000).then(() => 'paused')])
@@ -367,6 +373,7 @@ function fakeMachine(
     }
     if (route === '/v1/mic') {
       if (heardOwner === owner) isMicIgnored = body.ignores_mic === true
+      if (waiting.has(owner)) isKeyIgnoringMic = body.ignores_mic === true
       return json({})
     }
     if (route === '/v1/session') {
@@ -1128,6 +1135,161 @@ test('a key pressed while a reading resumes counts once it is heard', SLOW, asyn
     expect(await toggleShows(ui)).toBe('Pause')
     expect(host.played).toHaveLength(played + 1)
   }
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('the play/pause key resumes nothing while a microphone records, and says so; the button does', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(10)
+  host.setMic(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(100)
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.played).toHaveLength(1)
+  expect(host.toasts).toEqual(['Still paused: something is using your microphone. Press play here to hear it anyway'])
+  // Back and forward move it all the same, in silence.
+  expect(host.pressKey('next')).toBe(true)
+  await clock.settle()
+  expect(await litColour(ui, S2)).toBe(YELLOW)
+  expect(host.played).toHaveLength(1)
+
+  // Once nothing records it does not go on by itself, but the key resumes it.
+  host.setMic(false)
+  await clock.advance(20_000)
+  expect(host.played).toHaveLength(1)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toEqual([heard(S1), heard(S2)])
+
+  // The button resumes it whatever records.
+  host.setMic(true)
+  await clock.settle()
+  await press(ui, 'read')
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.toasts).toHaveLength(1)
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('a reading that goes on by itself after a microphone opened for a moment has the media keys again', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  const stopsFor = async (ms: number) => {
+    host.setMic(true)
+    await clock.advance(ms)
+    host.setMic(false)
+  }
+  await press(ui, 'read')
+  await clock.advance(10)
+  await stopsFor(300)
+  await clock.advance(700)
+  expect([await toggleShows(ui), host.played]).toEqual(['Pause', [heard(S1), heard(S1)]])
+  expect(host.pressKey()).toBe(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect([await toggleShows(ui), host.played.length]).toEqual(['Pause', 3])
+
+  // Pressed while it still records, play/pause resumes nothing; the reading goes on all the same once it is free.
+  host.setMic(true)
+  await clock.advance(200)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(200)
+  expect([await toggleShows(ui), host.played.length, host.toasts.length]).toEqual(['Resume', 3, 1])
+  host.setMic(false)
+  await clock.advance(600)
+  expect([await toggleShows(ui), host.played.length]).toEqual(['Pause', 4])
+
+  // Pressed once it is free, it resumes the reading at once, which is not asked for twice.
+  const asked = () => host.listed.filter(claim => claim === 'claim:yield').length
+  const before = asked()
+  await stopsFor(200)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect([await toggleShows(ui), host.played.length]).toEqual(['Pause', 5])
+  await clock.advance(950)
+  expect([await toggleShows(ui), host.played.length, asked()]).toEqual(['Pause', 5, before])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('moved just as it asks to go on by itself after a microphone, a reading stays paused, and keeps the media keys', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  host.setMic(true)
+  await clock.advance(200)
+  host.setMic(false)
+  const answer = host.holdBack('/v1/claim')
+  await clock.advance(900)
+  await press(ui, 'next')
+  answer()
+  await clock.advance(5000)
+  expect([await toggleShows(ui), host.played]).toEqual(['Resume', [heard(S1)]])
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect([await toggleShows(ui), host.played]).toEqual(['Pause', [heard(S1), heard(S2)]])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('a reading whose voice stopped in the middle, and was started again, has the media keys', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(500)
+  host.idleStop()
+  await clock.settle()
+  expect([await toggleShows(ui), host.played]).toEqual(['Pause', [heard(S1), heard(S1)]])
+  expect(host.pressKey()).toBe(true)
+  await clock.settle()
+  expect(await toggleShows(ui)).toBe('Resume')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect([await toggleShows(ui), host.played.length]).toEqual(['Pause', 3])
+  await press(ui, 'stop')
+  await ui.unmount()
+})
+
+test('with Ignore picked while it is paused, the play/pause key resumes a reading whatever records', SLOW, async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const host = fakeMachine(on, clock)
+  const ui = await $.ui.mount({ ...reply(), surface: 'vscode' })
+  await press(ui, 'read')
+  await clock.advance(10)
+  host.setMic(true)
+  await clock.settle()
+  await press(ui, 'settings')
+  await press(ui, 'advanced:toggle')
+  await press(ui, 'micPause:Ignore')
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
+  expect(host.played).toHaveLength(2)
+  expect(host.toasts).toEqual([])
+  // Kept through a pause: told again with each question.
+  await press(ui, 'read')
+  await clock.advance(20_000)
+  expect(host.pressKey()).toBe(true)
+  await clock.advance(10)
+  expect(await toggleShows(ui)).toBe('Pause')
   await press(ui, 'stop')
   await ui.unmount()
 })

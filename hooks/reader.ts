@@ -426,9 +426,10 @@ async function goOn($: $, r: Run) {
 
 /**
  * While the reading is paused, asks the service whether a media key was pressed: play has it go
- * on, previous and next move it, as the buttons do. The service holds each question until then, or
- * for a while. It ends with the pause, or with the service: one that stopped on its idle timer has
- * given the keys back. One that still starts is asked until it answers.
+ * on, unless a microphone records, and previous and next move it, as the buttons do. The service
+ * holds each question until then, or for a while. It ends with the pause, or with the service: one
+ * that stopped on its idle timer has given the keys back. One that still starts is asked until it
+ * answers.
  */
 function waitForKeys($: $, r: Run) {
   beside($, awaitKeys($, r))
@@ -452,7 +453,7 @@ async function awaitKeys($: $, r: Run) {
   while (isStill()) {
     r.isAwaitingKeys = true
     const isStarting = isComingUp()
-    const told = await call($, '/v1/paused', { owner, seconds: WAIT_S })
+    const told = await call($, '/v1/paused', { owner, seconds: WAIT_S, ignores_mic: !(await settingNow($, r.s, 'micPause')) })
     if (!isStill() || (!told.ok && !isStarting)) return
     if (!told.ok) {
       await soon($)
@@ -460,6 +461,8 @@ async function awaitKeys($: $, r: Run) {
     }
     if (told.data.state === 'resume') return toggle($)
     if (told.data.state === 'stepped') await move($, stepsIn(told.data))
+    // Not resumed, as the voice would end in what is dictated: said, or the key seems broken.
+    else if (told.data.state === 'mic') $.ui.toast('Still paused: something is using your microphone. Press play here to hear it anyway')
     else if (told.data.state !== 'paused') return
   }
 }
@@ -557,7 +560,7 @@ export async function setVoice($: $, s: Settings, voice: string, hello: string, 
  */
 export async function applyMicPause($: $, isPausing: boolean) {
   const r = run
-  if (r !== null && r.isClaimed) await call($, '/v1/mic', { owner: r.owner, ignores_mic: !isPausing })
+  if (r !== null && (r.isClaimed || r.isAwaitingKeys)) await call($, '/v1/mic', { owner: r.owner, ignores_mic: !isPausing })
 }
 
 /** Has the media keys work the reading there is, if any, or leave it alone, as just picked. */

@@ -224,10 +224,15 @@ Two things stay because you added them yourself: the marketplace entry in Claude
 - **Media keys.** From the moment you press play on a reply until it has been read, the keys that
   control music work the reading instead, whichever app you are in, and so do a headset's buttons.
   Play/pause (F8 on a Mac) pauses it and resumes it, and previous and next (F7 and F9) go back and
-  forward a sentence. A paused reading keeps the keys, for ten minutes at most. Then, or once the
-  reading ends, your music has them back. On Linux, a GNOME or KDE desktop leaves the keys with
-  music that was already playing. On Windows, a Bluetooth headset's buttons stay with your music. To
-  leave the keys alone, open **Advanced** in the gear menu and pick **Off** under Media keys.
+  forward a sentence. While something uses your microphone, play/pause does not resume a paused
+  reading, so the voice does not end up in what you dictate: press it again once you have finished,
+  or press play in the player to hear it anyway. To leave the keys alone, open **Advanced** in the
+  gear menu and pick **Off** under Media keys.
+- **Media keys and your music.** A paused reading keeps the keys, for ten minutes at most. Then, or
+  once the reading ends, your music has them back. On a Mac, an app that starts playing during a
+  reading takes the keys, and Firefox and VLC do so at each new song: pause the reading in its
+  player and play it again to have them back. On Linux, a GNOME or KDE desktop leaves the keys with
+  music that was already playing. On Windows, a Bluetooth headset's buttons stay with your music.
 - **Several sessions.** If Claude Code is open in several projects, only one answer is read at a time.
   When the voice passes from one session to another, it first says the name on that session's tab, or
   the project's folder while the tab has no name yet. To hear another name, rename the session with
