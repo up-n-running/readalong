@@ -333,7 +333,7 @@ silent programs:
 **Presses without an `NSApplication`.** 8 of 8 simulated presses were heard with one, and 8 of 8 without. One was missed in the very first try,
 probably because the script that pressed had ended too soon.
 
-**A pause by key ends the sound as `taken`,** the state an older session already knows from another session taking the voice. So a session
+**A pause by key ends the sound as `taken`** (`paused` on 0.4.0: [on-0.4.0.md](on-0.4.0.md)), the state an older session already knows from another session taking the voice. So a session
 still on an older version copes with a newer service. `PROTOCOL` stays 6: only routes and fields were added.
 
 **Linux: `GrabMediaPlayerKeys`.** Cinnamon gives the keys to the player that opened first, and leaves them there. Its source showed this call.
@@ -346,7 +346,7 @@ Hot keys need none. The price is that a Bluetooth headset's buttons, which do no
 **Choices the owner may want to change:**
 
 1. The setting is on by default, and called "Media keys".
-2. A paused reading keeps the keys for half an hour at most.
+2. A paused reading keeps the keys for half an hour at most, as long as an idle voice stayed up (ten minutes since 0.4.1).
 3. With two paused readings, play/pause resumes the one paused last, whichever session it is in.
 4. Play/pause resumes a paused reading, and never starts a new one. To do that, the service would have to hold the keys all the time.
 5. macOS's playback controls show "Claude's reply", by "readalong".
@@ -371,8 +371,8 @@ before, with delays larger than in real use, and none after.
 5. How the new row in Advanced looks in VS Code and in a terminal.
 6. Random presses with several sessions at once. The reviewer found two faults of that kind by hand, and says more could exist.
 7. macOS over SSH, and whether a player that drops out for a moment and comes back paused gets the keys back.
-8. Whether a reading stopped by a microphone should let go of the keys sooner. It keeps them for up to half an hour, like any
+8. Whether a reading stopped by a microphone should let go of the keys sooner. It keeps them for up to half an hour (ten minutes since 0.4.1), like any
    paused reading, so after dictating, play/pause resumes the reading and not the music.
 9. Music that takes the keys during a reading: [music-taking-the-keys.md](music-taking-the-keys.md).
-10. Resuming a reading by key while dictating: [f8-while-dictating.md](f8-while-dictating.md).
+10. Resuming a reading by key while dictating: since built, see [f8-while-dictating.md](f8-while-dictating.md).
 11. An error Spotify showed after some of these tests: [spotify-error.md](spotify-error.md).
