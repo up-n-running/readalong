@@ -133,6 +133,9 @@ RESUME_S = 30.0
 # How long a paused reading keeps the media keys, after the last press that moved it: as long as a
 # voice with nothing to read stays up. One forgotten would keep them from the music for good.
 KEPT_S = 30 * 60.0
+# How much longer than that its last question waits: Windows' clock moves in steps of a 64th of a
+# second, and by it a wait as long as what is left can end too soon.
+KEPT_MARGIN_S = 0.05
 # A session that has not said it is open for this long has gone (closed without saying so, or killed).
 SESSION_TTL_S = 90.0
 # How long the voice waits after the last session went before it exits: a session opened again
@@ -717,7 +720,7 @@ class Voice:
             turn, is_resuming = paused.turn, paused.is_told
             if is_resuming and not paused.steps:
                 paused.told.clear()
-        paused.told.wait(max(0.0, min(seconds, MAX_WAIT_S, paused.left())))
+        paused.told.wait(max(0.0, min(seconds, MAX_WAIT_S, paused.left() + KEPT_MARGIN_S)))
         with self.lock:
             paused.asking -= 1
             paused.seen = time.monotonic()

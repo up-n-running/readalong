@@ -1195,6 +1195,16 @@ class MediaKeysTest(unittest.TestCase):
             self.voice.press('toggle')
             self.assertEqual(self.voice.keys_state(), 'none')
 
+    def test_the_keys_go_back_in_one_answer_by_a_clock_that_moves_in_steps(self) -> None:
+        # Windows' clock moves 64 times a second, so a wait can end before the clock says it has.
+        exact, step = time.monotonic, 1 / 64
+        clock = unittest.mock.patch.object(self.serve.time, 'monotonic', lambda: exact() // step * step)
+        with clock, unittest.mock.patch.object(self.serve, 'KEPT_S', 0.3):
+            began = self.serve.time.monotonic()
+            while self.serve.time.monotonic() == began:
+                pass  # until it has just moved: 0.3 seconds on, it then says 0.297
+            self.assertEqual((self.told(self.wait('reader')), self.voice.keys_state()), ('over', 'none'))
+
     def test_of_two_readings_paused_the_last_resumes_and_then_the_other(self) -> None:
         first, second = self.wait('first'), self.wait('second')
         self.voice.press('toggle')
