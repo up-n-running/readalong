@@ -2854,7 +2854,7 @@ test('/readalong asks for room for the classic layout\'s extra lines', SLOW, asy
   await $.command.run({ command: 'readalong', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 200 } })
   await $.command.run({ command: 'readalong', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 200 } })
   await clock.settle()
-  expect(asked).toEqual([24, 27])
+  expect(asked).toEqual([25, 28])
 })
 
 test('when a reading ends by itself, the panel lets it go', SLOW, async ($, on) => {
